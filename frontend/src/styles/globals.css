@@ -1,0 +1,104 @@
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --primary: #F21260;
+  --secondary: #9353D4;
+}
+
+body {
+  margin: 0;
+  font-family: 'JetBrains Mono', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', monospace;
+}
+
+/* Radial gradient page background */
+.bg-radial-wash {
+  background: radial-gradient(ellipse at top right, hsl(var(--heroui-primary-50)) 0%, hsl(var(--heroui-background)) 45%);
+}
+.dark .bg-radial-wash {
+  background: radial-gradient(ellipse at top right, hsl(var(--heroui-content1)) 0%, hsl(var(--heroui-background)) 45%);
+}
+
+/* Card hover effects */
+.device-card {
+  transition: all 0.2s ease;
+}
+.device-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 25px hsl(var(--heroui-primary) / 0.15);
+}
+
+/* Status pulse */
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.status-dot.online {
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
+}
+.status-dot.offline {
+  background: #9ca3af;
+}
+
+/* Scan animation */
+@keyframes scan-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+.scanning {
+  animation: scan-pulse 1.5s ease-in-out infinite;
+}
+
+/* New device flash */
+@keyframes flash {
+  0%, 100% { background-color: transparent; }
+  25%, 75% { background-color: #bbf7d0; }
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: hsl(var(--heroui-primary-200)); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: hsl(var(--heroui-primary-300)); }
+.dark ::-webkit-scrollbar-thumb { background: hsl(var(--heroui-primary-800)); }
+.dark ::-webkit-scrollbar-thumb:hover { background: hsl(var(--heroui-primary-700)); }
+
+/* Floating blob animation for login/hero backgrounds */
+@keyframes blob-float {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(20px, -30px) scale(1.05); }
+  66% { transform: translate(-15px, 20px) scale(0.95); }
+}
+.blob-float { animation: blob-float 12s ease-in-out infinite; }
+.blob-float-slow { animation: blob-float 18s ease-in-out infinite; }
+
+/* react-grid-layout custom */
+.react-grid-item.react-grid-placeholder {
+  background: hsl(var(--heroui-primary-400)) !important;
+  opacity: 0.15 !important;
+  border-radius: 12px !important;
+}
+.dark .react-grid-item.react-grid-placeholder {
+  background: hsl(var(--heroui-primary)) !important;
+  opacity: 0.2 !important;
+}

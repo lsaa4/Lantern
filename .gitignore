@@ -1,0 +1,71 @@
+# ── Dependencies ──
+node_modules/
+backend/node_modules/
+frontend/node_modules/
+
+# ── Build output ──
+frontend/dist/
+backend/bin/
+
+# ── Runtime binaries ──
+runtime/
+scanner/scanner.exe
+*.exe
+*.dll
+*.pyd
+
+# ── Python cache ──
+__pycache__/
+*.pyc
+*.pyo
+
+# ── Sensitive: keys, secrets, cookies ──
+backend/data/.jwt_secret
+backend/data/.winnas_key
+backend/data/.storage_key
+backend/data/.keygen
+mikan_cookies.txt
+mikan_results.json
+
+# ── Database ──
+backend/data/devices.db
+backend/data/backups/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# ── Logs ──
+backend/data/logs/
+*.log
+
+# ── Cache ──
+backend/media_cache/
+backend/thumb_cache/
+
+# ── Test / scratch files ──
+test_login_py*.py
+test_quick.py
+
+# ── Cached personal data ──
+manage_page.html
+
+# ── OS files ──
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ── IDE / Editor ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Env ──
+.env
+.env.local
+.env.*.local
+
+# ── Scanner build artifacts ──
+scanner/scanner

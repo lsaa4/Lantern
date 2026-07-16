@@ -1,0 +1,308 @@
+
+import { useState, useEffect } from 'react';
+import { Button } from '@heroui/button';
+import { Card, CardBody } from '@heroui/card';
+import { Chip } from '@heroui/chip';
+import { Input } from '@heroui/input';
+import { Spinner } from '@heroui/spinner';
+import toast from 'react-hot-toast';
+import {
+  Cpu, MemoryStick, HardDrive, Clock,
+  Server, Zap, Settings, Wifi, Monitor,
+  Check, Info, Smartphone, Tablet,
+} from 'lucide-react';
+import {
+  fetchMonitoringConfig, saveMonitoringConfig,
+  collectMonitoringData, fetchMonitoringData,
+  type MonitoringConfig,
+} from '../store/api';
+
+interface Props {
+  deviceId: number;
+  deviceIp: string;
+  deviceType?: string;
+  isLocal?: boolean;
+}
+
+const fmtBytes = (b: number) => {
+  if (!b || b <= 0) return '-';
+  const gb = b / (1024 * 1024 * 1024);
+  return `${gb.toFixed(1)} GB`;
+};
+
+const CONFIDENCE_COLORS: Record<string, string> = {
+  high: '#4ade80',
+  medium: '#fbbf24',
+  low: '#94a3b8',
+};
+
+const CONFIDENCE_LABELS: Record<string, string> = {
+  high: '高',
+  medium: '中',
+  low: '低',
+};
+
+export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal }: Props) {
+  const [config, setConfig] = useState<MonitoringConfig | null>(null);
+  const [data, setData] = useState<any>(null);
+  const [passiveData, setPassiveData] = useState<any>(null);
+  const [lastCollected, setLastCollected] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [collecting, setCollecting] = useState(false);
+  const [showConfig, setShowConfig] = useState(false);
+
+  const [method, setMethod] = useState('auto');
+  const [sshPort, setSshPort] = useState('22');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [snmpCommunity, setSnmpCommunity] = useState('public');
+
+  const isPassiveDevice = ['phone', 'tablet', 'watch', 'smart', 'gaming', 'iot'].includes(deviceType || '');
+
+  useEffect(() => {
+    loadConfig();
+  }, [deviceId]);
+
+  const loadConfig = async () => {
+    setLoading(true);
+    try {
+      const cfg = await fetchMonitoringConfig(deviceId);
+      setConfig(cfg);
+      setMethod(cfg.method || 'auto');
+      setSshPort(String(cfg.ssh_port || 22));
+      setUsername(cfg.username || '');
+      setPassword(cfg.password || '');
+      setSnmpCommunity(cfg.snmp_community || 'public');
+
+      if (cfg.collected_data && Object.keys(cfg.collected_data).length > 0) {
+        const d = cfg.collected_data;
+        if (d._passive) {
+          setPassiveData(d);
+        } else {
+          setData(d);
+          setLastCollected(cfg.last_collected);
+        }
+      }
+    } catch {} finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCollect = async () => {
+    setCollecting(true);
+    try {
+      await saveMonitoringConfig(deviceId, {
+        method: method as any,
+        ssh_port: parseInt(sshPort) || 22,
+        username,
+        password,
+        snmp_community: snmpCommunity,
+        enabled: 1,
+      });
+
+      const result = await collectMonitoringData(deviceId);
+      if (result.data?._passive) {
+        setPassiveData(result.data);
+        setData(null);
+      } else {
+        setData(result.data);
+        setPassiveData(null);
+        setLastCollected(result.timestamp);
+      }
+      setShowConfig(false);
+    } catch (e: any) {
+      toast.error(e?.response?.data?.error || '采集失败');
+    } finally {
+      setCollecting(false);
+    }
+  };
+
+  const getColor = (pct: number) => {
+    if (pct < 50) return 'from-green-400 to-green-600';
+    if (pct < 80) return 'from-yellow-400 to-yellow-600';
+    return 'from-red-400 to-red-600';
+  };
+
+  if (loading) {
+    return <div className="flex justify-center py-8"><Spinner size="lg" color="primary" /></div>;
+  }
+
+  return (
+    <div className="space-y-3">
+      {passiveData && (
+        <Card className="bg-gradient-to-br from-tertiary-50/70 to-tertiary-100/30 dark:from-tertiary-900/70 dark:to-tertiary-800/30 backdrop-blur-sm border border-tertiary-200/30 dark:border-tertiary-700/30" radius="lg">
+          <CardBody className="p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold flex items-center gap-1.5 text-tertiary-700 dark:text-tertiary">
+                <Wifi size={14} />
+                被动识别
+              </h4>
+              <Chip size="sm" variant="flat" color="success" startContent={<Check size={12} />}>
+                {isPassiveDevice ? '已识别' : '基础完成'}
+              </Chip>
+            </div>
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs bg-white/50 dark:bg-black/20 rounded-lg p-3">
+              {passiveData.hostname && passiveData.hostname !== deviceIp && (
+                <div><span className="text-gray-400">主机名</span><p className="font-medium text-primary-900 dark:text-white">{passiveData.hostname}</p></div>
+              )}
+              {passiveData.osName && (
+                <div><span className="text-gray-400">操作系统</span><p className="font-medium text-primary-900 dark:text-white">{passiveData.osName}</p></div>
+              )}
+              {passiveData._source && (
+                <div><span className="text-gray-400">识别来源</span><Chip size="sm" variant="flat" className="h-4 text-[10px]">{passiveData._source}</Chip></div>
+              )}
+              {passiveData._confidence && (
+                <div>
+                  <span className="text-gray-400">置信度</span>
+                  <Chip size="sm" variant="flat" className="h-4 text-[10px]"
+                    style={{ color: CONFIDENCE_COLORS[passiveData._confidence] || '#94a3b8' }}>
+                    {CONFIDENCE_LABELS[passiveData._confidence] || passiveData._confidence}
+                  </Chip>
+                </div>
+              )}
+            </div>
+            {passiveData._hint && (
+              <p className="text-[10px] text-gray-400 flex items-center gap-1">
+                <Info size={10} />
+                {passiveData._hint}
+              </p>
+            )}
+          </CardBody>
+        </Card>
+      )}
+
+      {!isPassiveDevice && (
+        <div className="space-y-3">
+          {!passiveData && !data && (
+            <div className="text-center py-4 text-gray-400 bg-gray-50/30 dark:bg-background/30 rounded-xl">
+              <Server size={28} className="mx-auto mb-2 opacity-30" />
+              <p className="text-sm">暂无采集数据</p>
+              <p className="text-xs mt-1">{isLocal ? '本地设备可直接采集' : '点击下方按钮采集设备信息'}</p>
+            </div>
+          )}
+
+          {showConfig ? (
+            <Card className="bg-white/80 dark:bg-content1/80" radius="lg">
+              <CardBody className="p-4 space-y-3">
+                <h4 className="text-sm font-semibold text-primary-900 dark:text-white flex items-center gap-2">
+                  <Settings size={14} /> 采集配置
+                </h4>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <p className="text-[10px] text-gray-400 mb-1">采集方式</p>
+                    <select
+                      className="w-full px-2 py-1.5 text-sm rounded-lg border border-primary-200/50 dark:border-content2 bg-white dark:bg-content1 text-primary-900 dark:text-white"
+                      value={method}
+                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setMethod(e.target.value)}
+                    >
+                      <option value="auto">自动检测</option>
+                      <option value="ssh">SSH (Linux)</option>
+                      <option value="wmi">远程 WMI (Windows)</option>
+                      <option value="snmp">SNMP (路由器/NAS)</option>
+                    </select>
+                  </div>
+                  {method === 'ssh' && (
+                    <>
+                      <Input size="sm" label="SSH 端口" value={sshPort} onChange={e => setSshPort(e.target.value)} />
+                      {!isLocal && <Input size="sm" label="用户名" value={username} onChange={e => setUsername(e.target.value)} />}
+                      {!isLocal && <Input size="sm" label="密码" type="password" value={password} onChange={e => setPassword(e.target.value)} />}
+                    </>
+                  )}
+                  {method === 'snmp' && (
+                    <Input size="sm" label="SNMP Community" value={snmpCommunity} onChange={e => setSnmpCommunity(e.target.value)} />
+                  )}
+                  {method === 'wmi' && !isLocal && (
+                    <>
+                      <Input size="sm" label="用户名" value={username} onChange={e => setUsername(e.target.value)} />
+                      <Input size="sm" label="密码" type="password" value={password} onChange={e => setPassword(e.target.value)} />
+                    </>
+                  )}
+                </div>
+                <div className="flex gap-2 justify-end">
+                  <Button size="sm" variant="flat" onPress={() => setShowConfig(false)}>取消</Button>
+                  <Button
+                    size="sm" color="primary"
+                    isDisabled={collecting}
+                    startContent={collecting ? <Spinner size="sm" color="white" /> : <Zap size={14} />}
+                    onPress={handleCollect}
+                    className="bg-gradient-to-r from-primary-400 to-primary-600 text-white"
+                  >
+                    {collecting ? '采集中...' : '保存并采集'}
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
+          ) : (
+            <div className="flex gap-2">
+              <Button size="sm" variant="flat" startContent={<Settings size={14} />}
+                onPress={() => setShowConfig(true)}>采集配置</Button>
+              <Button size="sm" color="primary"
+                startContent={collecting ? <Spinner size="sm" color="white" /> : <Zap size={14} />}
+                isDisabled={collecting}
+                onPress={handleCollect}
+                className="bg-gradient-to-r from-primary-400 to-primary-600 text-white"
+              >
+                {collecting ? '采集中...' : '立即采集'}
+              </Button>
+            </div>
+          )}
+
+          {data && (
+            <div className="space-y-3">
+              {lastCollected && (
+                <p className="text-[10px] text-gray-400">上次采集: {new Date(lastCollected).toLocaleString('zh-CN')}</p>
+              )}
+
+              {data.cpu && (
+                <div className="bg-white/80 dark:bg-content1/80 rounded-xl p-4 border border-primary-200/20 dark:border-content2">
+                  <div className="flex items-center gap-2 mb-2"><Cpu size={16} className="text-cyan-500" /><span className="text-xs font-semibold text-primary-900 dark:text-white">CPU</span></div>
+                  {data.cpu.model && <p className="text-xs text-gray-400 mb-2 truncate">{data.cpu.model}</p>}
+                  {data.cpu.cores > 0 && <p className="text-[10px] text-gray-400 mb-2">{data.cpu.cores} 核心</p>}
+                  {data.cpu.usagePercent > 0 && (
+                    <div>
+                      <div className="flex justify-between text-xs mb-1"><span className="text-gray-400">使用率</span><span className="font-bold">{Math.round(data.cpu.usagePercent)}%</span></div>
+                      <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden"><div className={`h-full rounded-full bg-gradient-to-r ${getColor(data.cpu.usagePercent)}`} style={{ width: `${data.cpu.usagePercent}%` }} /></div>
+                    </div>
+                  )}
+                  {data.cpu.loadAvg && <p className="text-[10px] text-gray-400 mt-1">负载: {data.cpu.loadAvg}</p>}
+                </div>
+              )}
+
+              {data.memory && data.memory.total > 0 && (
+                <div className="bg-white/80 dark:bg-content1/80 rounded-xl p-4 border border-primary-200/20 dark:border-content2">
+                  <div className="flex items-center gap-2 mb-2"><MemoryStick size={16} className="text-purple-500" /><span className="text-xs font-semibold text-primary-900 dark:text-white">内存</span></div>
+                  <div className="flex justify-between text-xs mb-1"><span className="text-gray-400">已用</span><span className="font-bold">{data.memory.percent}%</span></div>
+                  <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden mb-1"><div className={`h-full rounded-full bg-gradient-to-r ${getColor(data.memory.percent)}`} style={{ width: `${data.memory.percent}%` }} /></div>
+                  <div className="flex justify-between text-[10px] text-gray-400"><span>已用: {fmtBytes(data.memory.used)}</span><span>可用: {fmtBytes(data.memory.free)}</span></div>
+                  <p className="text-[10px] text-gray-400 mt-0.5">总计: {fmtBytes(data.memory.total)}</p>
+                </div>
+              )}
+
+              {data.disks && data.disks.length > 0 && (
+                <div className="bg-white/80 dark:bg-content1/80 rounded-xl p-4 border border-primary-200/20 dark:border-content2">
+                  <div className="flex items-center gap-2 mb-2"><HardDrive size={16} className="text-amber-500" /><span className="text-xs font-semibold text-primary-900 dark:text-white">磁盘</span></div>
+                  <div className="space-y-2">
+                    {data.disks.map((disk: any, i: number) => (
+                      <div key={i} className="bg-gray-50 dark:bg-gray-800/30 rounded-lg p-2.5">
+                        <div className="flex justify-between items-center mb-1"><span className="text-xs font-medium">{disk.drive || disk.label || `分区 ${i + 1}`}</span><span className="text-[10px] text-gray-400">{disk.percent || 0}%</span></div>
+                        <div className="h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden"><div className={`h-full rounded-full bg-gradient-to-r ${getColor(disk.percent || 0)}`} style={{ width: `${disk.percent || 0}%` }} /></div>
+                        <div className="flex justify-between text-[10px] text-gray-400 mt-0.5"><span>已用 {fmtBytes(disk.used)}</span><span>可用 {fmtBytes(disk.free)}</span></div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {data.uptime && data.uptime.seconds > 0 && (
+                <div className="bg-white/80 dark:bg-content1/80 rounded-xl p-4 border border-primary-200/20 dark:border-content2">
+                  <div className="flex items-center gap-2 mb-1"><Clock size={16} className="text-blue-500" /><span className="text-xs font-semibold text-primary-900 dark:text-white">运行时长</span></div>
+                  <p className="text-sm font-bold">{data.uptime.label || '-'}</p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

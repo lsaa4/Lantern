@@ -1,0 +1,232 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dataDir = path.join(__dirname, '..', 'data');
+const KEYGEN_PATH = path.join(dataDir, '.keygen');
+
+let keyGen = { login: 0, storage: 0 };
+
+function loadKeyGen() {
+  try {
+    if (fs.existsSync(KEYGEN_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(KEYGEN_PATH, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        keyGen = {
+          login: parseInt(raw.login) || 0,
+          storage: parseInt(raw.storage) || 0,
+        };
+      }
+    }
+  } catch {}
+}
+
+function saveKeyGen() {
+  try {
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(KEYGEN_PATH, JSON.stringify(keyGen), { mode: 0o600 });
+  } catch {}
+}
+
+loadKeyGen();
+
+function currentGen(scope) {
+  return scope === 'storage' ? keyGen.storage : keyGen.login;
+}
+
+function bumpGen(scope) {
+  if (scope === 'storage') keyGen.storage++;
+  else keyGen.login++;
+  saveKeyGen();
+}
+
+const SECRET = (() => {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  const secretPath = path.join(__dirname, '..', 'data', '.jwt_secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing) return existing;
+    }
+  } catch {}
+  const newSecret = crypto.randomBytes(32).toString('hex');
+  try { fs.writeFileSync(secretPath, newSecret, { mode: 0o600 }); } catch {}
+  return newSecret;
+})();
+
+const TOKEN_DURATION = 120 * 60 * 60 * 1000;
+
+const validTokens = new Map();
+
+const loginAttempts = new Map();
+const MAX_LOGIN_ATTEMPTS = 10;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+export function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetTime) {
+    loginAttempts.set(ip, { count: 1, resetTime: now + LOGIN_WINDOW_MS });
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    return { allowed: false, retryAfter: Math.ceil((entry.resetTime - now) / 1000) };
+  }
+  entry.count++;
+  return { allowed: true };
+}
+
+function loadOrCreateAuthKey() {
+  if (process.env.WINNAS_KEY) return process.env.WINNAS_KEY;
+  const keyPath = path.join(__dirname, '..', 'data', '.winnas_key');
+  try {
+    if (fs.existsSync(keyPath)) {
+      const existing = fs.readFileSync(keyPath, 'utf8').trim();
+      if (existing) return existing;
+    }
+  } catch {}
+  const newKey = 'WN-' + crypto.randomBytes(12).toString('hex').toUpperCase();
+  try { fs.writeFileSync(keyPath, newKey, { mode: 0o600 }); } catch {}
+  return newKey;
+}
+
+let _cachedAuthKey = null;
+
+export function getAuthKey() {
+  if (_cachedAuthKey) return _cachedAuthKey;
+  _cachedAuthKey = loadOrCreateAuthKey();
+  return _cachedAuthKey;
+}
+
+export function generateWinNASKey() {
+  const newKey = 'WN-' + crypto.randomBytes(12).toString('hex').toUpperCase();
+  const keyPath = path.join(__dirname, '..', 'data', '.winnas_key');
+  try { fs.writeFileSync(keyPath, newKey, { mode: 0o600 }); } catch {}
+  _cachedAuthKey = newKey;
+  bumpGen('login');
+  for (const [token, payload] of [...validTokens]) {
+    if (payload.scope === 'login') validTokens.delete(token);
+  }
+  return newKey;
+}
+
+function loadOrCreateStorageKey() {
+  if (process.env.STORAGE_KEY) return process.env.STORAGE_KEY;
+  const keyPath = path.join(__dirname, '..', 'data', '.storage_key');
+  try {
+    if (fs.existsSync(keyPath)) {
+      const existing = fs.readFileSync(keyPath, 'utf8').trim();
+      if (existing) return existing;
+    }
+  } catch {}
+  const newKey = 'ST-' + crypto.randomBytes(12).toString('hex').toUpperCase();
+  try { fs.writeFileSync(keyPath, newKey, { mode: 0o600 }); } catch {}
+  return newKey;
+}
+
+let _cachedStorageKey = null;
+
+export function getStorageKey() {
+  if (_cachedStorageKey) return _cachedStorageKey;
+  _cachedStorageKey = loadOrCreateStorageKey();
+  return _cachedStorageKey;
+}
+
+export function generateStorageKey() {
+  const newKey = 'ST-' + crypto.randomBytes(12).toString('hex').toUpperCase();
+  const keyPath = path.join(__dirname, '..', 'data', '.storage_key');
+  try { fs.writeFileSync(keyPath, newKey, { mode: 0o600 }); } catch {}
+  _cachedStorageKey = newKey;
+  bumpGen('storage');
+  for (const [token, payload] of [...validTokens]) {
+    if (payload.scope === 'storage') validTokens.delete(token);
+  }
+  return newKey;
+}
+
+export function issueToken(scope = 'login') {
+  const payload = {
+    sub: scope === 'storage' ? 'storage' : 'winnas',
+    scope,
+    gen: currentGen(scope),
+    iat: Date.now(),
+    exp: Date.now() + TOKEN_DURATION,
+  };
+  const token = createToken(payload);
+  validTokens.set(token, payload);
+  return token;
+}
+
+function createToken(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET).update(`${header}.${body}`).digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+export function verifyToken(token) {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const cached = validTokens.get(token);
+    if (cached) {
+      if (cached.gen !== currentGen(cached.scope)) {
+        validTokens.delete(token);
+        return null;
+      }
+      if (cached.exp > Date.now()) return cached;
+      validTokens.delete(token);
+      return null;
+    }
+
+    const sig = crypto.createHmac('sha256', SECRET).update(`${parts[0]}.${parts[1]}`).digest('base64url');
+    if (sig !== parts[2]) return null;
+
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+    if (payload.gen !== currentGen(payload.scope)) return null;
+    if (payload.exp <= Date.now()) return null;
+
+    validTokens.set(token, payload);
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export const TOKEN_DURATION_MS = TOKEN_DURATION;
+
+function extractToken(req) {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7);
+  }
+  if (req.query.token && typeof req.query.token === 'string') {
+    return req.query.token;
+  }
+  return null;
+}
+
+export function authMiddleware(req, res, next) {
+  if (req.path === '/api/health' || req.path.startsWith('/api/auth/')) {
+    return next();
+  }
+  const token = extractToken(req);
+  if (!token) return res.status(401).json({ error: '未授权：请先登录' });
+  const payload = verifyToken(token);
+  if (!payload) return res.status(401).json({ error: '令牌无效或已过期' });
+  req.auth = payload;
+  next();
+}
+
+export function storageAuthMiddleware(req, res, next) {
+  const token = extractToken(req);
+  if (!token) return res.status(401).json({ error: '未授权：请先进行存储密钥验证' });
+  const payload = verifyToken(token);
+  if (!payload) return res.status(401).json({ error: '令牌无效或已过期' });
+  if (payload.scope !== 'storage') return res.status(403).json({ error: '此操作需要存储访问密钥' });
+  req.auth = payload;
+  next();
+}
