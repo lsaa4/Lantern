@@ -6,6 +6,11 @@ Lantern 是一款自托管的 Web 应用，可以自动扫描、识别并监控�
 
 ![封面图](frontend/public/favicon.jpg)
 
+> **⚠️ 目前主要支持 Windows 平台**
+> SMB 文件浏览和 WMI 监控功能依赖 Windows 特有命令，
+> Linux/macOS 上可运行后端核心和 Go 扫描器，
+> 但部分功能暂时受限。欢迎 PR！
+
 ## 功能特性
 
 🔍 **设备发现** — 通过 ARP、ICMP Ping 扫描以及高性能 Go 并发扫描器，自动发现局域网内所有在线设备。
