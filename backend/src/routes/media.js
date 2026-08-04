@@ -3,7 +3,7 @@ import { getMediaInfo, generateThumbnail, streamRTSP, captureRTSPSnapshot, getDu
 import { existsSync, statSync, createReadStream } from 'fs';
 import { resolve as pathResolve, extname, join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { authMiddleware } from '../auth.js';
+import { authMiddleware, storageAuthMiddleware } from '../auth.js';
 import { resolveSmbPath } from './smb.js';
 
 const router = Router();
@@ -17,7 +17,7 @@ router.get('/status', authMiddleware, (req, res) => {
   res.json({ ffmpeg: true });
 });
 
-router.get('/info', authMiddleware, async (req, res) => {
+router.get('/info', storageAuthMiddleware, async (req, res) => {
   try {
     const filePath = req.query.path;
     const mountId = req.query.mountId;
@@ -31,11 +31,12 @@ router.get('/info', authMiddleware, async (req, res) => {
     res.json({ ...info, file_size: stat.size, file_mtime: stat.mtime.toISOString() });
   } catch (err) {
     console.error('[media/info]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[media] error:', err.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
-router.get('/thumbnail', authMiddleware, async (req, res) => {
+router.get('/thumbnail', storageAuthMiddleware, async (req, res) => {
   try {
     const filePath = req.query.path;
     const mountId = req.query.mountId;
@@ -44,8 +45,9 @@ router.get('/thumbnail', authMiddleware, async (req, res) => {
     if (!absPath || !existsSync(absPath)) return res.status(404).json({ error: 'File not found' });
     if (!VIDEO_EXTENSIONS.has(extname(absPath).toLowerCase())) return res.status(400).json({ error: 'Not a video file' });
 
-    const time = parseFloat(req.query.time) || 10;
-    const width = parseInt(req.query.width) || 320;
+    // 参数钳制，防资源耗尽
+    const time = Math.max(0, parseFloat(req.query.time) || 10);
+    const width = Math.min(1920, Math.max(16, parseInt(req.query.width) || 320));
     const result = await generateThumbnail(absPath, { time, width });
 
     res.setHeader('Content-Type', result.mime);
@@ -53,28 +55,34 @@ router.get('/thumbnail', authMiddleware, async (req, res) => {
     createReadStream(result.path).pipe(res);
   } catch (err) {
     console.error('[media/thumbnail]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[media] error:', err.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
 router.get('/camera/snapshot', authMiddleware, async (req, res) => {
   try {
     const rtspUrl = req.query.url;
-    if (!rtspUrl) return res.status(400).json({ error: 'url (RTSP) required' });
+    if (!rtspUrl || typeof rtspUrl !== 'string') return res.status(400).json({ error: 'url (RTSP) required' });
+    // 协议白名单：仅允许 RTSP，防 ffmpeg 输入面 SSRF（file:/http:/concat: 等拒绝）
+    if (!/^rtsps?:\/\//i.test(rtspUrl)) return res.status(400).json({ error: '仅支持 rtsp:// 或 rtsps:// 地址' });
     const result = await captureRTSPSnapshot(rtspUrl);
     res.setHeader('Content-Type', result.mime);
     res.setHeader('Cache-Control', 'no-cache');
     createReadStream(result.path).pipe(res);
   } catch (err) {
     console.error('[media/camera/snapshot]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[media] error:', err.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
 router.get('/camera/stream', authMiddleware, (req, res) => {
   try {
     const rtspUrl = req.query.url;
-    if (!rtspUrl) return res.status(400).json({ error: 'url (RTSP) required' });
+    if (!rtspUrl || typeof rtspUrl !== 'string') return res.status(400).json({ error: 'url (RTSP) required' });
+    // 协议白名单：仅允许 RTSP，防 ffmpeg 输入面 SSRF
+    if (!/^rtsps?:\/\//i.test(rtspUrl)) return res.status(400).json({ error: '仅支持 rtsp:// 或 rtsps:// 地址' });
     const resolution = req.query.resolution || '720p';
     const { stream, contentType, process: ffProc } = streamRTSP(rtspUrl, { resolution });
 
@@ -84,7 +92,7 @@ router.get('/camera/stream', authMiddleware, (req, res) => {
     stream.pipe(res);
 
     ffProc.on('error', (err) => {
-      if (!res.headersSent) res.status(500).json({ error: err.message });
+      if (!res.headersSent) res.status(500).json({ error: '操作失败，请查看服务端日志' });
     });
 
     req.on('close', () => {
@@ -97,7 +105,7 @@ router.get('/camera/stream', authMiddleware, (req, res) => {
   }
 });
 
-router.get('/duration', authMiddleware, async (req, res) => {
+router.get('/duration', storageAuthMiddleware, async (req, res) => {
   try {
     const filePath = req.query.path;
     const mountId = req.query.mountId;
@@ -108,11 +116,12 @@ router.get('/duration', authMiddleware, async (req, res) => {
     res.json({ duration, path: filePath });
   } catch (err) {
     console.error('[media/duration]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[media] error:', err.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
-router.get('/sprite', authMiddleware, async (req, res) => {
+router.get('/sprite', storageAuthMiddleware, async (req, res) => {
   try {
     const filePath = req.query.path;
     const mountId = req.query.mountId;
@@ -120,9 +129,10 @@ router.get('/sprite', authMiddleware, async (req, res) => {
     const absPath = resolveMediaPath(filePath, mountId, req);
     if (!absPath || !existsSync(absPath)) return res.status(404).json({ error: 'File not found' });
 
-    const interval = parseInt(req.query.interval) || 10;
-    const thumbWidth = parseInt(req.query.thumbWidth) || 160;
-    const cols = parseInt(req.query.cols) || 10;
+    // 参数钳制，防资源耗尽
+    const interval = Math.min(3600, Math.max(1, parseInt(req.query.interval) || 10));
+    const thumbWidth = Math.min(1920, Math.max(16, parseInt(req.query.thumbWidth) || 160));
+    const cols = Math.min(20, Math.max(1, parseInt(req.query.cols) || 10));
 
     const result = await generateSprite(absPath, { interval, thumbWidth, cols });
 
@@ -136,11 +146,12 @@ router.get('/sprite', authMiddleware, async (req, res) => {
     });
   } catch (err) {
     console.error('[media/sprite]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[media] error:', err.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
-router.get('/sprite-img', (req, res) => {
+router.get('/sprite-img', authMiddleware, (req, res) => {
   const key = req.query.key;
   if (!key) return res.status(400).end();
   const safeKey = key.replace(/[^a-f0-9]/gi, '');

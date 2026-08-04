@@ -36,7 +36,7 @@ export function isStorageAuthenticated(): boolean {
   return !!getStorageToken();
 }
 
-export const api = axios.create({ baseURL: '/api' });
+export const api = axios.create({ baseURL: '/api', timeout: 10000 });
 
 api.interceptors.request.use((config) => {
   const token = getToken();

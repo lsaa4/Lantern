@@ -108,7 +108,7 @@ export function SmbProvider({ children }: { children: ReactNode }) {
       if (err?.response?.status === 401) {
         handleDisconnect(mid);
       } else {
-        if (dirPath) { persistPath(''); localStorage.removeItem(LS_PATH); }
+        // 失败时保持当前 dirPath，不重置为根目录
         toast.error(err?.response?.data?.error || '加载文件列表失败');
       }
     } finally { setLoading(false); }
@@ -139,7 +139,11 @@ export function SmbProvider({ children }: { children: ReactNode }) {
         const savedPath = localStorage.getItem(LS_PATH) || '';
         loadFiles(savedPath, target.mountId);
       }
-    }).catch(() => {});
+    }).catch((err: any) => {
+      // 失败时重置标记，允许后续重试
+      mountsLoadedRef.current = false;
+      toast.error(err?.response?.data?.error || '获取挂载列表失败');
+    });
   }, [loadFiles, persistMount]);
 
   const handleConnect = useCallback(async (cfg: { share: string; username: string; password: string; domain: string; label: string }) => {

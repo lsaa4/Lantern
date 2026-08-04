@@ -81,7 +81,7 @@ export function runScan(options = {}) {
         if (!trimmed) continue;
         try {
           const evt = JSON.parse(trimmed);
-          if (evt.ip != null) {
+          if (evt.ip != null && evt.ip !== '0.0.0.0' && evt.type !== 'progress' && evt.type !== 'summary') {
             devices.push(evt);
           }
         } catch {}
@@ -96,7 +96,7 @@ export function runScan(options = {}) {
       if (lineBuf.trim()) {
         try {
           const evt = JSON.parse(lineBuf.trim());
-          if (evt.ip != null) devices.push(evt);
+          if (evt.ip != null && evt.ip !== '0.0.0.0' && evt.type !== 'progress' && evt.type !== 'summary') devices.push(evt);
         } catch {}
       }
       if (code === 0) {

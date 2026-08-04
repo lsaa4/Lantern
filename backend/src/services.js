@@ -266,9 +266,11 @@ export function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GE
         });
       });
     });
-    req.on('error', () => resolve({ reachable: false }));
-    req.on('timeout', () => { req.destroy(); resolve({ reachable: false }); });
-    setTimeout(() => { req.destroy(); resolve({ reachable: false }); }, timeout);
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    req.on('error', () => done({ reachable: false }));
+    req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
+    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout);
     if (reqBody && method === 'POST') {
       req.write(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody));
     }
@@ -355,9 +357,11 @@ export function httpProbeForm(ip, port, protocol, path, options = {}) {
         });
       });
     });
-    req.on('error', () => resolve({ reachable: false }));
-    req.on('timeout', () => { req.destroy(); resolve({ reachable: false }); });
-    setTimeout(() => { req.destroy(); resolve({ reachable: false }); }, timeout + 500);
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    req.on('error', () => done({ reachable: false }));
+    req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
+    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout + 500);
     if (bodyData) {
       req.write(bodyData);
     }

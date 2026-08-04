@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import os from 'os';
 import cors from 'cors';
 import { execSync } from 'child_process';
 import fs from 'fs';
@@ -7,7 +8,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { scanLAN, startScheduledScan, stopScheduledScan } from './discover.js';
 import { initDb, saveDbNow } from './db.js';
-import { authMiddleware, storageAuthMiddleware, issueToken, getAuthKey, getStorageKey, generateWinNASKey, generateStorageKey, checkLoginRateLimit, TOKEN_DURATION_MS } from './auth.js';
+import { authMiddleware, storageAuthMiddleware, issueToken, getAuthKey, getStorageKey, generateWinNASKey, generateStorageKey, checkLoginRateLimit, recordLoginFailure, resetLoginRateLimit, TOKEN_DURATION_MS } from './auth.js';
 import devicesRouter from './routes/devices.js';
 import settingsRouter from './routes/settings.js';
 import servicesRouter from './routes/services.js';
@@ -46,7 +47,9 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const app = express();
-const PORT = 5173;
+// PORT 仅接受合法端口号，防止环境变量被注入进 shell 命令
+const rawPort = parseInt(process.env.PORT, 10);
+const PORT = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5173;
 
 try {
   if (process.platform === 'win32') {
@@ -56,10 +59,21 @@ try {
       const parts = line.trim().split(/\s+/);
       const pid = parts[parts.length - 1];
       if (pid && pid !== '0') {
+        // 仅当占用进程是本应用（命令行含 backend/index.js 或 lantern）时才强杀，避免误杀无关进程
+        let isOurs = false;
         try {
-          execSync(`taskkill /F /PID ${pid}`, { stdio: 'pipe', timeout: 2000 });
-          console.log(`  释放端口 ${PORT}: 已杀进程 PID=${pid}`);
+          const cmd = execSync(`wmic process where processid=${pid} get commandline /value`, { encoding: 'utf8', timeout: 3000 });
+          const cmdLine = (cmd || '').toLowerCase();
+          isOurs = cmdLine.includes('index.js') || cmdLine.includes('lantern') || cmdLine.includes('backend');
         } catch {}
+        if (isOurs) {
+          try {
+            execSync(`taskkill /F /PID ${pid}`, { stdio: 'pipe', timeout: 2000 });
+            console.log(`  Port ${PORT} released: killed PID=${pid}`);
+          } catch {}
+        } else {
+          console.error(`  Port ${PORT} is in use by PID=${pid} (not Lantern). Skipping.`);
+        }
       }
     }
   } else {
@@ -68,10 +82,29 @@ try {
 } catch {
 }
 
+// ── CORS ─────────────────────────────────────────────────
+// 安全默认：仅允许本机回环来源（localhost:5173 / 127.0.0.1:5173），
+// 拒绝与 credentials 组合的 '*' 通配来源，防止任意网页跨域窃取密钥。
+// 局域网访问：通过 ALLOWED_ORIGINS 环境变量追加来源（逗号分隔），
+// 例如 ALLOWED_ORIGINS=http://192.168.1.5:5173,http://192.168.1.6:5173
+const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const allowedOrigins = new Set(
+  DEFAULT_ALLOWED_ORIGINS.concat(
+    (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)
+  )
+);
+
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // 非浏览器请求（curl、本机脚本等）不受 CORS 约束
+  return allowedOrigins.has(origin);
+}
+
 app.use(cors({
-  origin: process.env.NODE_ENV === 'production' 
-    ? (process.env.ALLOWED_ORIGINS || 'http://localhost:5173').split(',')
-    : '*',
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    callback(null, allowedOrigins.has(origin));
+  },
   credentials: true,
 }));
 app.use(express.json({ limit: '1mb' }));
@@ -94,9 +127,11 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (key !== getAuthKey()) {
+    recordLoginFailure(clientIp);
     return res.status(403).json({ error: '密钥错误' });
   }
 
+  resetLoginRateLimit(clientIp);
   const token = issueToken('login');
   res.json({ token, expiresIn: TOKEN_DURATION_MS });
 });
@@ -114,37 +149,49 @@ app.post('/api/auth/login-storage', (req, res) => {
   }
 
   if (key !== getStorageKey()) {
+    recordLoginFailure(clientIp);
     return res.status(403).json({ error: '存储密钥错误' });
   }
 
+  resetLoginRateLimit(clientIp);
   const token = issueToken('storage');
   res.json({ token, expiresIn: TOKEN_DURATION_MS });
 });
 
 app.get('/api/auth/key', (req, res) => {
   if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   res.json({ key: getAuthKey() });
 });
 
 app.get('/api/auth/storage-key', (req, res) => {
   if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   res.json({ key: getStorageKey() });
 });
 
 app.post('/api/auth/key/regenerate', (req, res) => {
   if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   const newKey = generateWinNASKey();
+  printStartupInfo();
   res.json({ key: newKey, message: '登录密钥已重新生成，所有旧登录令牌已失效' });
 });
 
 app.post('/api/auth/storage-key/regenerate', (req, res) => {
   if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   const newKey = generateStorageKey();
+  printStartupInfo();
   res.json({ key: newKey, message: '存储密钥已重新生成，所有旧存储令牌已失效' });
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  let version = 'unknown';
+  try {
+    version = fs.readFileSync(join(__dirname, '..', '..', 'VERSION'), 'utf8').trim();
+  } catch {}
+  res.json({ status: 'ok', version, timestamp: new Date().toISOString() });
 });
 
 app.use('/api/devices', authMiddleware, devicesRouter);
@@ -202,6 +249,54 @@ function gracefulShutdown(signal) {
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
+// ── Startup info display ─────────────────────────────────
+function getLanIPv4() {
+  const ips = [];
+  const ifaces = os.networkInterfaces();
+  for (const name of Object.keys(ifaces)) {
+    for (const it of ifaces[name] || []) {
+      if (it && it.family === 'IPv4' && !it.internal) ips.push(it.address);
+    }
+  }
+  return ips;
+}
+
+function printStartupInfo() {
+  const authKey = getAuthKey();
+  const storageKey = getStorageKey();
+  const lanIps = getLanIPv4();
+  const border = '  ════════════════════════════════════════════════════';
+  const sep = '  ────────────────────────────────────────────────────';
+  console.log('');
+  console.log(border);
+  console.log('   Lantern started successfully');
+  console.log(border);
+  console.log(`   Local:      http://localhost:${PORT}`);
+  for (const ip of lanIps) {
+    console.log(`   LAN:        http://${ip}:${PORT}`);
+  }
+  console.log(`   IP:         ${lanIps.length ? lanIps.join(', ') : '(none)'}`);
+  console.log(`   Port:       ${PORT}`);
+  console.log(sep);
+  console.log(`   Login key:  ${authKey}   (main login, 120h session)`);
+  console.log(`   Storage key:${storageKey}   (local file access, 120h session)`);
+  console.log(border);
+  console.log('   Press Enter to reprint this info');
+  console.log('');
+}
+
+// Pressing Enter (or typing "i"/"info") in the console reprints the info.
+function setupConsoleReprint() {
+  if (!process.stdin.isTTY) return;
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    const s = String(chunk).trim().toLowerCase();
+    if (s === '' || s === 'i' || s === 'info') {
+      printStartupInfo();
+    }
+  });
+}
+
 initDb().then(() => {
   server = http.createServer(app);
   server.timeout = 120000;
@@ -230,19 +325,10 @@ initDb().then(() => {
       process.exit(1);
     });
     server.listen({ port: PORT, host: '0.0.0.0', reuseAddr: true }, () => {
-      const authKey = getAuthKey();
-  const storageKey = getStorageKey();
-  console.log(`\n ═══════════════════════════════════════════════`);
-   console.log(`  Lantern  http://localhost:${PORT}`);
-  console.log(`  Health:  http://localhost:${PORT}/api/health`);
-  console.log(`  ═══════════════════════════════════════════════`);
-  console.log(`  Login Key:   ${authKey}`);
-  console.log(`  (120h session, for main app access)`);
-  console.log(`  Storage Key: ${storageKey}`);
-  console.log(`  (120h session, for local device filesystem)`);
-  console.log(` ═══════════════════════════════════════════════\n`);
-  startScheduledScan();
-  startServicePolling();
+      printStartupInfo();
+      setupConsoleReprint();
+      startScheduledScan();
+      startServicePolling();
     });
   }
 

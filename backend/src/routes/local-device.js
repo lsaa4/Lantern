@@ -25,6 +25,16 @@ import { verifyToken, storageAuthMiddleware, authMiddleware } from '../auth.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const router = Router();
 
+// ── Helper: build a PowerShell command that emits UTF-8 output ──
+// IMPORTANT: do NOT use "chcp 65001" here. execSync children share the
+// parent's console, and changing the console code page makes conhost
+// clear its screen buffer (this wiped the startup banner with the keys).
+// Instead we encode the output as UTF-8 bytes and write them straight to
+// the redirected stdout pipe, leaving the console code page untouched.
+function psCmd(script) {
+  return `powershell -NoProfile -Command "$o = (${script}) -join [Environment]::NewLine; $b = [Text.Encoding]::UTF8.GetBytes($o); [Console]::OpenStandardOutput().Write($b, 0, $b.Length)"`;
+}
+
 // ── Helper: parse PowerShell CSV line (handles quoted fields) ──
 function parseCSVLine(line) {
   const result = [];
@@ -118,7 +128,7 @@ function getGPUInfo() {
     if (process.platform === 'win32') {
       // Step 1: Get GPU names + driver versions from WMI
       const output = execSync(
-        'powershell -NoProfile -Command "chcp 65001 | Out-Null; Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | ConvertTo-Csv -NoTypeInformation"',
+        psCmd('Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | ConvertTo-Csv -NoTypeInformation'),
         { encoding: 'utf8', timeout: 10000 }
       );
       const lines = output.trim().split('\n').filter(Boolean);
@@ -148,7 +158,7 @@ function getGPUInfo() {
       let wmiVram = [];
       try {
         const wmiOut = execSync(
-          'powershell -NoProfile -Command "chcp 65001 | Out-Null; Get-CimInstance Win32_VideoController | Select-Object AdapterRAM | ConvertTo-Csv -NoTypeInformation"',
+          psCmd('Get-CimInstance Win32_VideoController | Select-Object AdapterRAM | ConvertTo-Csv -NoTypeInformation'),
           { encoding: 'utf8', timeout: 10000 }
         );
         const wmiLines = wmiOut.trim().split('\n').filter(Boolean);
@@ -215,7 +225,7 @@ function getOSInfo() {
   if (platform === 'win32') {
     try {
       const osInfo = execSync(
-        'powershell -NoProfile -Command "chcp 65001 >$null; Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version | ConvertTo-Csv -NoTypeInformation"',
+        psCmd('Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version | ConvertTo-Csv -NoTypeInformation'),
         { encoding: 'utf8', timeout: 10000 }
       );
       const lines = osInfo.trim().split('\n').filter(Boolean);
@@ -249,7 +259,7 @@ function getDiskInfo() {
   try {
     if (process.platform === 'win32') {
       const output = execSync(
-        'powershell -NoProfile -Command "chcp 65001 >$null; Get-CimInstance Win32_LogicalDisk -Filter \'DriveType=3\' | Select-Object DeviceID, Size, FreeSpace, VolumeName | ConvertTo-Csv -NoTypeInformation"',
+        psCmd("Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, Size, FreeSpace, VolumeName | ConvertTo-Csv -NoTypeInformation"),
         { encoding: 'utf8', timeout: 10000 }
       );
       const lines = output.trim().split('\n').filter(Boolean);
@@ -334,7 +344,8 @@ router.get('/info', authMiddleware, async (req, res) => {
     };
     res.json(info);
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -347,7 +358,11 @@ router.get('/info', authMiddleware, async (req, res) => {
 const fsAuth = storageAuthMiddleware;
 
 // ── Root directory configuration ───────────────────────────
-// Default: user home directory. Override via WINNAS_ROOT env var.
+// 注意：本模块是「本地设备文件管理」接口，设计上允许全盘访问——
+// 绝对路径（D:\folder、C:\path）、盘符（D:）与 UNC 路径（\\server\share）
+// 均为显式放行的全盘访问，访问控制由 storageAuthMiddleware（存储密钥）负责。
+// ROOT 仅作为相对路径的默认解析根（默认用户主目录，可用 WINNAS_ROOT 覆盖），
+// 并非安全沙箱边界。
 const ROOT = process.env.WINNAS_ROOT || os.homedir();
 
 function resolveSafe(subPath) {
@@ -364,7 +379,7 @@ function resolveSafe(subPath) {
     return driveOnly[1].toUpperCase() + ':\\';
   }
 
-  // Absolute path (D:\folder, C:\path, \\server\share)
+  // Absolute path (D:\folder, C:\path, \\server\share) — 全盘访问设计，显式放行
   if (path.isAbsolute(normalized)) {
     const resolved = path.resolve(normalized);
     const parsed = path.parse(resolved);
@@ -374,7 +389,7 @@ function resolveSafe(subPath) {
     return resolved;
   }
 
-  // Relative path: resolve against ROOT, check it stays within ROOT
+  // Relative path: resolve against ROOT（默认解析根，非安全沙箱）
   const resolved = path.resolve(ROOT, normalized);
   const rootNorm = ROOT.replace(/\\/g, '/').toLowerCase();
   const resolvedNorm = resolved.replace(/\\/g, '/').toLowerCase();
@@ -435,7 +450,8 @@ router.get('/fs/drives', fsAuth, (req, res) => {
     });
     res.json({ path: '', files });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -468,7 +484,8 @@ router.get('/fs/list', fsAuth, (req, res) => {
     });
     res.json({ path: subPath, files });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -492,7 +509,8 @@ router.post('/fs/mkdir', fsAuth, (req, res) => {
       modified: new Date().toISOString(), ext: '',
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -518,7 +536,8 @@ router.get('/fs/read', fsAuth, (req, res) => {
       modified: stat.mtime.toISOString(), content, tooLarge: false,
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -537,7 +556,8 @@ router.post('/fs/write', fsAuth, (req, res) => {
       modified: s ? s.mtime.toISOString() : new Date().toISOString(),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -556,7 +576,8 @@ router.delete('/fs/delete', fsAuth, (req, res) => {
     else fs.unlinkSync(targetPath);
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -576,7 +597,8 @@ router.post('/fs/rename', fsAuth, (req, res) => {
     fs.renameSync(oldPath, newPath);
     res.json({ success: true, newPath: path.relative(ROOT, newPath) });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[local-device] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -606,48 +628,66 @@ router.get('/fs/download', fsAuth, (req, res) => {
       pdf: 'application/pdf',
     };
     const mimeType = mimeTypes[ext] || 'application/octet-stream';
+    // 脚本类 MIME（SVG/HTML/XML）强制 attachment + nosniff，防同源 XSS
+    const isScriptable = ['svg', 'html', 'htm', 'xml', 'xhtml'].includes(ext);
+    const isDownload = req.query.download === '1';
+    const disposition = (isDownload || isScriptable) ? 'attachment' : 'inline';
 
     const range = req.headers.range;
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunkSize = end - start + 1;
-      if (start >= fileSize || end >= fileSize || start < 0 || isNaN(start)) {
+      if (range.includes(',')) {
+        // 多段 Range 不支持
         res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
         return;
       }
+      const parts = range.replace(/bytes=/i, '').split('-');
+      let start, end;
+      if (parts[0] === '' && parts[1] !== undefined) {
+        // suffix range: bytes=-N
+        const n = parseInt(parts[1], 10);
+        if (isNaN(n) || n <= 0) {
+          res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        start = Math.max(fileSize - n, 0);
+        end = fileSize - 1;
+      } else {
+        start = parseInt(parts[0], 10);
+        end = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
+        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= fileSize || end >= fileSize) {
+          res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+      }
+      const chunkSize = end - start + 1;
       res.status(206);
-      const isDownload = req.query.download === '1';
       res.set({
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
         'Content-Length': String(chunkSize),
         'Content-Type': mimeType,
-        'Content-Disposition': isDownload
-          ? `attachment; filename="${encodeURIComponent(fileName)}"`
-          : `inline; filename="${encodeURIComponent(fileName)}"`,
+        'Content-Disposition': `${disposition}; filename="${encodeURIComponent(fileName)}"`,
+        'X-Content-Type-Options': 'nosniff',
       });
       const stream = fs.createReadStream(filePath, { start, end });
       stream.pipe(res);
-      stream.on('error', () => { if (!res.headersSent) res.status(500).end(); });
+      stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy(); });
       return;
     }
 
-    const isDownload = req.query.download === '1';
     res.set({
       'Content-Type': mimeType,
-      'Content-Disposition': isDownload
-        ? `attachment; filename="${encodeURIComponent(fileName)}"`
-        : `inline; filename="${encodeURIComponent(fileName)}"`,
+      'Content-Disposition': `${disposition}; filename="${encodeURIComponent(fileName)}"`,
       'Accept-Ranges': 'bytes',
       'Content-Length': String(fileSize),
+      'X-Content-Type-Options': 'nosniff',
     });
     const stream = fs.createReadStream(filePath);
     stream.pipe(res);
-    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); });
+    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy(); });
   } catch (e) {
-    if (!res.headersSent) res.status(500).json({ error: e.message });
+    console.error('[local-device] download error:', e.message);
+    if (!res.headersSent) res.status(500).json({ error: '读取文件失败，请查看服务端日志' });
   }
 });
 

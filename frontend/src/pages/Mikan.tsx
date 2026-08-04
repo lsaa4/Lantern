@@ -252,8 +252,8 @@ function AnimeCard({ anime, index }: { anime: MikanAnime; index: number }) {
                       <div className="divide-y divide-gray-100 dark:divide-gray-800 border border-gray-100 dark:border-gray-800 rounded-xl overflow-hidden bg-white dark:bg-gray-900/30">
                         {items
                           .sort((a, b) => b.pubDate.localeCompare(a.pubDate))
-                          .map((item, i) => (
-                            <TorrentRow key={i} item={item} downloading={downloading} onDownload={handleDownload} />
+                          .map((item) => (
+                            <TorrentRow key={item.torrentUrl} item={item} downloading={downloading} onDownload={handleDownload} />
                           ))}
                       </div>
                     </div>
@@ -406,7 +406,7 @@ function MikanInner() {
             ) : (
               <motion.div className="space-y-3 pb-8" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
                 {rssAnimes.map((anime, i) => (
-                  <AnimeCard key={anime.title} anime={anime} index={i} />
+                  <AnimeCard key={anime.title + '-' + (anime.items[0]?.torrentUrl || '')} anime={anime} index={i} />
                 ))}
               </motion.div>
             )}

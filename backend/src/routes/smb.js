@@ -30,7 +30,12 @@ export function resolveSmbPath(req, mountId, filePath) {
   const mount = sessions.get(sid).get(mountId);
   if (!mount || !mount.client) return null;
   const relPath = (filePath || '').replace(/\//g, '\\').replace(/^\\+/, '');
-  return relPath ? path.join(mount.client.uncPath, relPath) : mount.client.uncPath;
+  if (!relPath) return mount.client.uncPath;
+  const joined = path.join(mount.client.uncPath, relPath);
+  const rootNorm = mount.client.uncPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const joinedNorm = joined.replace(/\\/g, '/').toLowerCase();
+  if (joinedNorm !== rootNorm && !joinedNorm.startsWith(rootNorm + '/')) return null;
+  return joined;
 }
 
 function generateMountId() {
@@ -112,12 +117,21 @@ router.post('/connect', async (req, res) => {
       connectedAt: new Date().toISOString(),
     });
 
-    const files = await listDirectory(client, '');
+    let files;
+    try {
+      files = await listDirectory(client, '');
+    } catch (e) {
+      // 连接成功但目录不可访问：清理挂载与凭据，避免残留
+      console.error(`[SMB] listDirectory failed for ${client.uncPath}: ${e.message}`);
+      disconnectClient(cfg);
+      getSession(req).delete(mountId);
+      throw e;
+    }
     console.log(`[SMB] Connected successfully (${mountId}): ${files.length} files in root`);
     res.json({ success: true, mountId, label: mountLabel, files });
   } catch (e) {
     console.error('[SMB] Unexpected error:', e.stack || e.message);
-    res.status(500).json({ error: e.message });
+    res.status(500).json({ error: '连接失败，请查看服务端日志' });
   }
 });
 
@@ -157,7 +171,10 @@ router.get('/list', async (req, res) => {
       return res.status(403).json({ error: '无权访问此目录' });
     if (msg.includes('not found') || msg.includes('enoent'))
       return res.status(404).json({ error: '目录不存在' });
-    res.status(500).json({ error: e.message });
+    if (msg.includes('非法路径'))
+      return res.status(400).json({ error: '非法路径' });
+    console.error('[SMB] list error:', e.message);
+    res.status(500).json({ error: '目录读取失败，请查看服务端日志' });
   }
 });
 
@@ -173,7 +190,10 @@ router.post('/mkdir', async (req, res) => {
     const entry = await createDirectory(m.client, (parentPath || '').replace(/\//g, '\\'), name);
     res.json({ success: true, ...entry });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    const msg = (e.message || '').toLowerCase();
+    if (msg.includes('非法') || msg.includes('invalid')) return res.status(400).json({ error: '非法目录名' });
+    console.error('[SMB] mkdir error:', e.message);
+    res.status(500).json({ error: '创建目录失败，请查看服务端日志' });
   }
 });
 
@@ -189,7 +209,10 @@ router.post('/rename', async (req, res) => {
     await renameEntry(m.client, (filePath || '').replace(/\//g, '\\'), newName);
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    const msg = (e.message || '').toLowerCase();
+    if (msg.includes('非法') || msg.includes('invalid')) return res.status(400).json({ error: '非法的新名称' });
+    console.error('[SMB] rename error:', e.message);
+    res.status(500).json({ error: '重命名失败，请查看服务端日志' });
   }
 });
 
@@ -215,7 +238,10 @@ router.delete('/delete', async (req, res) => {
     }
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    const msg = (e.message || '').toLowerCase();
+    if (msg.includes('非法路径')) return res.status(400).json({ error: '非法路径' });
+    console.error('[SMB] delete error:', e.message);
+    res.status(500).json({ error: '删除失败，请查看服务端日志' });
   }
 });
 
@@ -228,6 +254,9 @@ router.post('/write', async (req, res) => {
     const { path: filePath, content } = req.body;
     if (!filePath || content === undefined) {
       return res.status(400).json({ error: '缺少文件路径或内容' });
+    }
+    if (typeof content !== 'string') {
+      return res.status(400).json({ error: '文件内容必须是文本' });
     }
 
     const fp = (filePath || '').replace(/\//g, '\\');
@@ -249,11 +278,13 @@ router.post('/write', async (req, res) => {
     res.json({ success: true, size: newSize, modified: new Date().toISOString() });
   } catch (e) {
     console.error('[SMB] Write error:', e.message);
-    res.status(500).json({ error: `写入失败: ${e.message}` });
+    res.status(500).json({ error: '写入失败，请查看服务端日志' });
   }
 });
 
 // ── Upload file ─────────────────────────────────────────────
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1GB
+
 router.post('/upload', async (req, res) => {
   try {
     const m = getMount(req);
@@ -262,16 +293,42 @@ router.post('/upload', async (req, res) => {
     const parentPath = (req.query.path || '').replace(/\//g, '\\');
     const rawFileName = req.headers['x-file-name'];
     if (!rawFileName) return res.status(400).json({ error: '缺少文件名 (X-File-Name header)' });
-    const fileName = decodeURIComponent(rawFileName);
+    let fileName;
+    try {
+      fileName = decodeURIComponent(rawFileName);
+    } catch {
+      return res.status(400).json({ error: '文件名编码无效' });
+    }
+    if (!fileName || fileName.length > 255 || /[\\/]|\.\./.test(fileName)) {
+      return res.status(400).json({ error: '非法的文件名' });
+    }
+
+    const declaredLen = parseInt(req.headers['content-length'] || '0', 10);
+    if (!isNaN(declaredLen) && declaredLen > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ error: '文件过大（超过 1GB 限制）' });
+    }
 
     const fullPath = parentPath ? `${parentPath}\\${fileName}` : fileName;
     const writeStream = createWriteStream(m.client, fullPath);
     let bytesWritten = 0;
+    let aborted = false;
 
     await new Promise((resolve, reject) => {
       writeStream.on('finish', () => { resolve(); });
-      writeStream.on('error', (err) => { reject(err); });
-      req.on('data', (chunk) => { bytesWritten += chunk.length; });
+      writeStream.on('error', (err) => {
+        aborted = true;
+        reject(err);
+      });
+      req.on('data', (chunk) => {
+        bytesWritten += chunk.length;
+        if (bytesWritten > MAX_UPLOAD_BYTES) {
+          aborted = true;
+          writeStream.destroy();
+          req.unpipe(writeStream);
+          req.destroy();
+          reject(new Error('上传超过 1GB 限制'));
+        }
+      });
       req.on('error', (err) => {
         writeStream.destroy();
         reject(err);
@@ -279,9 +336,11 @@ router.post('/upload', async (req, res) => {
       req.pipe(writeStream);
     });
 
+    if (aborted) return;
     res.json({ success: true, name: fileName, size: bytesWritten });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[SMB] Upload error:', e.message);
+    if (!res.headersSent) res.status(e.message.includes('1GB') ? 413 : 500).json({ error: e.message.includes('1GB') ? '文件过大（超过 1GB 限制）' : '上传失败，请查看服务端日志' });
   }
 });
 
@@ -307,6 +366,9 @@ router.get('/read', async (req, res) => {
       console.error(`[SMB] stat failed for ${uncPath}: ${e.message}`);
       return res.status(404).json({ error: '文件不存在' });
     }
+    if (fileStat.isDirectory()) {
+      return res.status(400).json({ error: '不能读取目录' });
+    }
     const fileSize = fileStat.size || 0;
     const fileName = filePath.replace(/\\/g, '/').split('/').pop();
 
@@ -323,16 +385,32 @@ router.get('/read', async (req, res) => {
     };
     const mimeType = mimeTypes[ext] || 'application/octet-stream';
     const isDownload = req.query.download === '1';
+    // 脚本类 MIME（SVG/HTML/XML）强制 attachment，防同源 XSS
+    const isScriptable = ['svg', 'html', 'htm', 'xml', 'xhtml'].includes(ext);
+    const disposition = (isDownload || isScriptable) ? 'attachment' : 'inline';
 
     const range = req.headers.range;
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      let end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-
-      if (start >= fileSize || end >= fileSize || start < 0 || isNaN(start)) {
-        res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
-        return;
+      if (range.includes(',')) {
+        // 多段 Range 不支持
+        return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+      }
+      const parts = range.replace(/bytes=/i, '').split('-');
+      let start, end;
+      if (parts[0] === '' && parts[1] !== undefined) {
+        // suffix range: bytes=-N
+        const n = parseInt(parts[1], 10);
+        if (isNaN(n) || n <= 0) {
+          return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+        }
+        start = Math.max(fileSize - n, 0);
+        end = fileSize - 1;
+      } else {
+        start = parseInt(parts[0], 10);
+        end = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
+        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= fileSize || end >= fileSize) {
+          return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+        }
       }
 
       if (end - start + 1 > CHUNK_CAP) {
@@ -346,9 +424,8 @@ router.get('/read', async (req, res) => {
         'Accept-Ranges': 'bytes',
         'Content-Length': String(chunkSize),
         'Content-Type': mimeType,
-        'Content-Disposition': isDownload
-          ? `attachment; filename="${encodeURIComponent(fileName)}"`
-          : `inline; filename="${encodeURIComponent(fileName)}"`,
+        'Content-Disposition': `${disposition}; filename="${encodeURIComponent(fileName)}"`,
+        'X-Content-Type-Options': 'nosniff',
         'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, Content-Type',
         'Cross-Origin-Resource-Policy': 'cross-origin',
       });
@@ -358,18 +435,17 @@ router.get('/read', async (req, res) => {
       readStream.on('error', (err) => {
         console.error('[SMB] Range stream error:', err.message);
         if (!res.headersSent) res.status(500).json({ error: '读取文件失败' });
-        else res.end();
+        else res.destroy();
       });
       return;
     }
 
     res.set({
       'Content-Type': mimeType,
-      'Content-Disposition': isDownload
-        ? `attachment; filename="${encodeURIComponent(fileName)}"`
-        : `inline; filename="${encodeURIComponent(fileName)}"`,
+      'Content-Disposition': `${disposition}; filename="${encodeURIComponent(fileName)}"`,
       'Accept-Ranges': 'bytes',
       'Content-Length': String(fileSize),
+      'X-Content-Type-Options': 'nosniff',
       'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, Content-Type',
       'Cross-Origin-Resource-Policy': 'cross-origin',
     });
@@ -378,11 +454,11 @@ router.get('/read', async (req, res) => {
     readStream.on('error', (err) => {
       console.error('[SMB] Read stream error:', err.message);
       if (!res.headersSent) res.status(500).json({ error: '读取文件失败' });
-      else res.end();
+      else res.destroy();
     });
   } catch (e) {
     console.error(`[SMB] read uncaught error: ${e.message}`, e.stack?.split('\n').slice(0, 3).join('\n'));
-    if (!res.headersSent) res.status(500).json({ error: e.message });
+    if (!res.headersSent) res.status(500).json({ error: '读取文件失败，请查看服务端日志' });
   }
 });
 
@@ -407,7 +483,10 @@ router.get('/info', async (req, res) => {
       supportsRange: true,
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    const msg = (e.message || '').toLowerCase();
+    if (msg.includes('非法路径')) return res.status(400).json({ error: '非法路径' });
+    console.error('[SMB] info error:', e.message);
+    res.status(500).json({ error: '获取文件信息失败，请查看服务端日志' });
   }
 });
 

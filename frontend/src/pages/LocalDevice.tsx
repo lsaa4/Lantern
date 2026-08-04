@@ -47,6 +47,17 @@ function getFileIcon(file: LocalFile): string {
 
 type LocalDeviceInfo = import('../store/api').LocalDeviceInfo;
 
+// 字段缺失时的兜底默认值，避免 info 子字段为空导致崩溃
+const EMPTY_INFO: LocalDeviceInfo = {
+  uptime: { seconds: 0, days: 0, hours: 0, minutes: 0, label: '--' },
+  cpu: { model: '未知', cores: 0, physicalCores: 0, usagePercent: 0 },
+  memory: { total: 0, used: 0, free: 0, percent: 0, totalFormatted: '--', usedFormatted: '--', freeFormatted: '--' },
+  gpu: { gpus: [] },
+  os: { platform: '', name: '未知', version: '', arch: '', hostname: '--' },
+  disks: { disks: [] },
+  timestamp: '',
+};
+
 function UptimeCard({ uptime }: { uptime: LocalDeviceInfo['uptime'] }) {
   return (
     <Card className="bg-white/80 dark:bg-content1/80 border border-primary-200/30 dark:border-content2" radius="lg">
@@ -684,12 +695,12 @@ export default function LocalDevicePage() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          <UptimeCard uptime={info!.uptime} />
-          <CPUCard cpu={info!.cpu} />
-          <MemoryCard mem={info!.memory} />
-          <GPUCard gpu={info!.gpu} />
-          <DiskCard disks={info!.disks} />
-          <OSCard os={info!.os} />
+          <UptimeCard uptime={info?.uptime ?? EMPTY_INFO.uptime} />
+          <CPUCard cpu={info?.cpu ?? EMPTY_INFO.cpu} />
+          <MemoryCard mem={info?.memory ?? EMPTY_INFO.memory} />
+          <GPUCard gpu={info?.gpu ?? EMPTY_INFO.gpu} />
+          <DiskCard disks={info?.disks ?? EMPTY_INFO.disks} />
+          <OSCard os={info?.os ?? EMPTY_INFO.os} />
         </div>
 
         <div>

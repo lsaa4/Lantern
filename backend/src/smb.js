@@ -77,10 +77,10 @@ export function getClient({ share, domain = '', username, password }) {
 export function disconnectClient({ share, domain = '', username }) {
   let parsed;
   try { parsed = parseUncPath(share); } catch { return; }
+  // 无条件尝试删除凭据（不依赖 credCache，防止连接失败路径残留）
+  removeCredentials(parsed.host, parsed.shareName);
   const key = clientKey(parsed.uncPath, domain, username);
   if (clients.has(key)) {
-    const client = clients.get(key);
-    removeCredentials(parsed.host, parsed.shareName);
     clients.delete(key);
   }
 }
@@ -91,6 +91,7 @@ let credCache = new Set();
 async function connectWithCredentials(host, shareName, username, password, domain) {
   if (!validateHost(host)) throw new Error(`无效的主机名: "${host}"`);
   if (!validateUser(username)) throw new Error(`无效的用户名: "${username}"`);
+  if (domain && !validateUser(domain)) throw new Error(`无效的域: "${domain}"`);
   const uncPath = `\\\\${host}\\${shareName}`;
   if (credCache.has(uncPath)) return;
 
@@ -112,10 +113,15 @@ async function connectWithCredentials(host, shareName, username, password, domai
   const netOutput = ((result.stdout || '') + (result.stderr || '')).toString().trim();
   console.log(`[SMB] net use: status=${result.status} ${netOutput.slice(0, 200)}`);
 
+  // net use 一旦成功即记录，确保后续 disconnect 能执行 net use /delete
+  if (result.status === 0) credCache.add(uncPath);
+
   try {
     await fs.stat(uncPath);
   } catch (e) {
     console.error(`[SMB] stat failed for ${uncPath}: ${e.message}`);
+    // 会话已建立但不可访问：主动清理凭据，防止残留
+    if (result.status === 0) removeCredentials(host, shareName);
     throw new Error(`无法访问共享 "${uncPath}": ${e.message || e.code || '未知错误'}`);
   }
 
@@ -125,7 +131,6 @@ async function connectWithCredentials(host, shareName, username, password, domai
 
 function removeCredentials(host, shareName) {
   const uncPath = shareName ? `\\\\${host}\\${shareName}` : `\\\\${host}`;
-  if (!credCache.has(uncPath)) return;
   try {
     spawnSync('net', ['use', uncPath, '/delete', '/y'], {
       encoding: 'utf8', timeout: 5000, windowsHide: true,
@@ -135,9 +140,18 @@ function removeCredentials(host, shareName) {
 }
 
 // ── Path helpers ──────────────────────────────────────────────
+// 防路径穿越：规范化后必须仍位于共享根（client.uncPath）之下，
+// 拒绝 .. 逃逸、绝对路径、盘符与 UNC 直通。
 function fullPath(client, filePath = '') {
   const p = (filePath || '').replace(/\//g, '\\').replace(/^\\+/, '');
-  return p ? path.join(client.uncPath, p) : client.uncPath;
+  if (!p) return client.uncPath;
+  const joined = path.join(client.uncPath, p);
+  const rootNorm = client.uncPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const joinedNorm = joined.replace(/\\/g, '/').toLowerCase();
+  if (joinedNorm !== rootNorm && !joinedNorm.startsWith(rootNorm + '/')) {
+    throw new Error('非法路径：不允许访问共享根之外的路径');
+  }
+  return joined;
 }
 
 // ── File entry mapper ─────────────────────────────────────────
@@ -203,6 +217,9 @@ export async function getStat(client, filePath) {
 
 /** Create a directory (relative to share root) */
 export async function createDirectory(client, parentPath, name) {
+  if (typeof name !== 'string' || !name || /[\\/]|\.\./.test(name)) {
+    throw new Error('非法的目录名');
+  }
   const fp = fullPath(client, parentPath ? `${parentPath}\\${name}` : name);
   await fs.mkdir(fp, { recursive: true });
   return await getStat(client, parentPath ? `${parentPath}\\${name}` : name);
@@ -210,6 +227,9 @@ export async function createDirectory(client, parentPath, name) {
 
 /** Rename a file/directory */
 export async function renameEntry(client, oldPath, newName) {
+  if (typeof newName !== 'string' || !newName || /[\\/]|\.\./.test(newName)) {
+    throw new Error('非法的新名称');
+  }
   const oldFp = fullPath(client, oldPath);
   const parentDir = path.dirname(oldFp);
   await fs.rename(oldFp, path.join(parentDir, newName));

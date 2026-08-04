@@ -2,30 +2,35 @@
 title Lantern
 cd /d "%~dp0"
 
-echo ====================================
-echo   Lantern - Portable Edition
-echo ====================================
+:: ============ Startup Banner ============
+color 0A
 echo.
+type banner.txt
+echo.
+echo  Lantern - LAN Device Discovery ^& Monitoring
+echo  ================================================
+echo.
+color 07
 
-if not exist "node.exe" (
-    echo [ERROR] node.exe not found!
+if not exist "runtime\node.exe" (
+    echo [ERROR] runtime\node.exe not found!
     pause
     exit /b 1
 )
 
-:: Release port 5173
+:: Release port 5173 (only kill Lantern's own processes)
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr /c:":5173 " ^| findstr LISTENING 2^>nul') do (
-    taskkill /F /PID %%a >nul 2>&1
+    for /f "usebackq tokens=2 delims==" %%c in (`wmic process where processid=%%a get commandline /value 2^>nul ^| find "="`) do (
+        echo %%c | findstr /i "lantern backend index.js" >nul && taskkill /F /PID %%a >nul 2>&1
+    )
 )
 
 ping -n 2 127.0.0.1 >nul
 
 echo Starting Lantern server...
 echo.
-echo   Open your browser to: http://localhost:5173
-echo   Press Ctrl+C in this window to stop.
-echo.
 
-".\node.exe" ".\backend\src\index.js"
+set NODE_OPTIONS=--openssl-legacy-provider
+".\runtime\node.exe" ".\backend\src\index.js"
 
 pause

@@ -70,7 +70,18 @@ lantern/
 └── build.ps1         # 构建脚本
 ```
 
-## 快速开始
+## 下载与安装（普通用户）
+
+1. 前往 [Releases](https://github.com/lsaa4/Lantern/releases) 下载最新的 `lantern-portable-win-vX.Y.Z.zip`
+2. 解压到任意目录
+3. 双击 `start.bat` 启动
+4. 控制台会打印一行 `[auth] Login key: xxxxxxxx`，复制该密钥
+5. 浏览器打开 http://localhost:5173 ，粘贴密钥登录
+
+> 便携包已内置 Node.js、ffmpeg、Python，无需额外安装任何依赖。
+> 如需更丰富的操作系统指纹识别，可额外安装 [Nmap](https://nmap.org/) 并加入 PATH。
+
+## 快速开始（开发者）
 
 ### 前置依赖
 

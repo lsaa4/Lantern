@@ -360,14 +360,14 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
                   <div className="bg-gray-50/50 dark:bg-background/50 rounded-xl p-4 text-sm">
                     <h4 className="text-xs font-semibold mb-2 flex items-center gap-1"><Search size={14} className="text-primary-600" />识别详情</h4>
                     <div className="space-y-2 text-xs">
-                      <div className="flex justify-between"><span className="text-gray-400">识别来源</span><span className="font-medium">{detail.identification.method}</span></div>
+                      <div className="flex justify-between"><span className="text-gray-400">识别来源</span><span className="font-medium">{detail.identification?.method ?? '未知'}</span></div>
                       <div className="flex justify-between"><span className="text-gray-400">自动识别</span>
-                        <Chip size="sm" variant="flat" color={detail.identification.auto_detected ? 'success' : 'warning'}>
-                          {detail.identification.auto_detected ? '是' : '已手动修正'}
+                        <Chip size="sm" variant="flat" color={detail.identification?.auto_detected ? 'success' : 'warning'}>
+                          {detail.identification?.auto_detected ? '是' : '已手动修正'}
                         </Chip>
                       </div>
-                      {detail.identification.identified_by === 'manual' && (
-                        <div className="flex justify-between"><span className="text-gray-400">手动识别时间</span><span>{formatTime(detail.identification.identified_at)}</span></div>
+                      {detail.identification?.identified_by === 'manual' && (
+                        <div className="flex justify-between"><span className="text-gray-400">手动识别时间</span><span>{formatTime(detail.identification?.identified_at ?? '')}</span></div>
                       )}
                     </div>
                   </div>

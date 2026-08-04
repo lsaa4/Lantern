@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { Button } from '@heroui/button';
@@ -56,11 +56,16 @@ export default function Dashboard() {
 
   useEffect(() => { ensureStarted(); }, [ensureStarted]);
 
+  // 记录已处理过的 deviceId，避免轮询/重复渲染反复重置搜索
+  const handledDeviceIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     const deviceId = searchParams.get('deviceId');
-    if (deviceId && devices.length > 0) {
+    if (!deviceId || handledDeviceIdRef.current === deviceId) return;
+    if (devices.length > 0) {
       const dev = devices.find(d => d.id === parseInt(deviceId));
       if (dev) {
+        handledDeviceIdRef.current = deviceId;
         setSearch(dev.ip || dev.hostname || '');
         setSelectedTab('devices');
       }
@@ -69,13 +74,13 @@ export default function Dashboard() {
 
   const hasFilters = !!(typeFilter || osFilter || statusFilter || search);
 
-  const typeChartData = stats ? Object.entries(stats.typeDistribution).map(([name, value]) => ({
+  const typeChartData = Object.entries(stats?.typeDistribution || {}).map(([name, value]) => ({
     name: TYPE_LABELS[name] || name, value,
-  })) : [];
+  }));
 
-  const osChartData = stats ? Object.entries(stats.osDistribution).map(([name, value]) => ({
+  const osChartData = Object.entries(stats?.osDistribution || {}).map(([name, value]) => ({
     name: OS_LABELS[name] || name, value,
-  })) : [];
+  }));
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">

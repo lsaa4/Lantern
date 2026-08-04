@@ -125,6 +125,8 @@ export default function Aria2Monitor({ service, conn }: Props) {
   const [detailGid, setDetailGid] = useState<string | null>(null);
   const [waitingOffset, setWaitingOffset] = useState(0);
   const [stoppedOffset, setStoppedOffset] = useState(0);
+  const [canLoadMoreW, setCanLoadMoreW] = useState(true);
+  const [canLoadMoreS, setCanLoadMoreS] = useState(true);
   const [globalLimits, setGlobalLimits] = useState<{ dl: string; ul: string }>({ dl: '', ul: '' });
   const [editLimits, setEditLimits] = useState<{ dl: string; ul: string }>({ dl: '', ul: '' });
   const [savingLimits, setSavingLimits] = useState(false);
@@ -211,8 +213,9 @@ export default function Aria2Monitor({ service, conn }: Props) {
     if (!connId) return;
     const wOff = override?.waitingOffset ?? waitingOffset;
     const sOff = override?.stoppedOffset ?? stoppedOffset;
-    const isAppendW = (override?.waitingOffset ?? waitingOffset) > 0;
-    const isAppendS = (override?.stoppedOffset ?? stoppedOffset) > 0;
+    // 只有用户点击"加载更多"（显式传入 override）时合并，轮询一律替换列表
+    const isAppendW = override?.waitingOffset !== undefined && override.waitingOffset > 0;
+    const isAppendS = override?.stoppedOffset !== undefined && override.stoppedOffset > 0;
     try {
       const [active, waiting, stopped, stat] = await Promise.all([
         tellActive(connId),
@@ -222,8 +225,21 @@ export default function Aria2Monitor({ service, conn }: Props) {
       ]);
       failCountRef.current = 0;
       setActiveTask((Array.isArray(active) ? active : []).map(mapTask));
-      setWaitingTask(prev => isAppendW && tab === 'waiting' ? [...prev, ...(Array.isArray(waiting) ? waiting : []).map(mapTask)] : (Array.isArray(waiting) ? waiting : []).map(mapTask));
-      setStoppedTask(prev => isAppendS && tab === 'stopped' ? [...prev, ...(Array.isArray(stopped) ? stopped : []).map(mapTask)] : (Array.isArray(stopped) ? stopped : []).map(mapTask));
+      setWaitingTask(prev => {
+        const mapped = (Array.isArray(waiting) ? waiting : []).map(mapTask);
+        if (!(isAppendW && tab === 'waiting')) return mapped;
+        const seen = new Set(prev.map(t => t.gid));
+        return [...prev, ...mapped.filter(t => !seen.has(t.gid))];
+      });
+      setStoppedTask(prev => {
+        const mapped = (Array.isArray(stopped) ? stopped : []).map(mapTask);
+        if (!(isAppendS && tab === 'stopped')) return mapped;
+        const seen = new Set(prev.map(t => t.gid));
+        return [...prev, ...mapped.filter(t => !seen.has(t.gid))];
+      });
+      // 返回空数组说明没有更多可加载
+      setCanLoadMoreW((Array.isArray(waiting) ? waiting : []).length > 0);
+      setCanLoadMoreS((Array.isArray(stopped) ? stopped : []).length > 0);
       const dl = parseInt(stat?.downloadSpeed || '0');
       const ul = parseInt(stat?.uploadSpeed || '0');
       setStats({
@@ -248,8 +264,14 @@ export default function Aria2Monitor({ service, conn }: Props) {
     if (state !== 'connected') return;
     setLoading(true);
     loadTasks().finally(() => setLoading(false));
-    const timer = setInterval(() => { loadTasks(); }, 2000);
-    const onVis = () => { if (document.hidden) clearInterval(timer); };
+    let timer = setInterval(() => { loadTasks(); }, 2000);
+    const onVis = () => {
+      if (document.hidden) clearInterval(timer);
+      else if (document.visibilityState === 'visible') {
+        clearInterval(timer);
+        timer = setInterval(() => { loadTasks(); }, 2000);
+      }
+    };
     document.addEventListener('visibilitychange', onVis);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVis); };
   }, [state, loadTasks]);
@@ -583,9 +605,9 @@ export default function Aria2Monitor({ service, conn }: Props) {
                 </motion.div>
               ))
             )}
-            {tab !== 'active' && filtered.length > 0 && (
+            {tab !== 'active' && filtered.length > 0 && (tab === 'waiting' ? canLoadMoreW : canLoadMoreS) && (
               <div className="py-3 text-center">
-                <Button size="sm" variant="flat" onPress={() => {
+                <Button size="sm" variant="flat" isDisabled={tab === 'waiting' ? !canLoadMoreW : !canLoadMoreS} onPress={() => {
                   if (tab === 'waiting') { const o = waitingOffset + 1000; setWaitingOffset(o); loadTasks({ waitingOffset: o }); }
                   else { const o = stoppedOffset + 1000; setStoppedOffset(o); loadTasks({ stoppedOffset: o }); }
                 }}>

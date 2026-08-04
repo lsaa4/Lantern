@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Card, CardBody } from '@heroui/card';
 import { Button } from '@heroui/button';
@@ -29,6 +29,20 @@ export default function TerminalPage() {
 
   const activeTab = tabs.find(t => t.sessionId === activeId) || null;
   const anyConnected = tabs.some(t => t.status === 'attached');
+
+  // 稳定的 ref 回调（空依赖）：避免每次渲染销毁重建 xterm 实例。
+  // 通过 data-session-id 取会话 id，并用 ref 保存最新回调避免闭包过期。
+  const registerRef = useRef(registerContainer);
+  registerRef.current = registerContainer;
+  const unregisterRef = useRef(unregisterContainer);
+  unregisterRef.current = unregisterContainer;
+  const containerRef = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const sid = el.dataset.sessionId;
+    if (!sid) return;
+    registerRef.current(sid, el);
+    return () => unregisterRef.current(sid);
+  }, []);
 
   return (
     <div className="max-w-7xl mx-auto space-y-3">
@@ -95,10 +109,8 @@ export default function TerminalPage() {
             {tabs.map(tab => (
               <div
                 key={tab.sessionId}
-                ref={(el) => {
-                  if (el) registerContainer(tab.sessionId, el);
-                  else unregisterContainer(tab.sessionId);
-                }}
+                data-session-id={tab.sessionId}
+                ref={containerRef}
                 onClick={() => focusActive()}
                 style={{ position: 'absolute', inset: 0, display: activeId === tab.sessionId ? 'block' : 'none', cursor: 'text' }}
               />

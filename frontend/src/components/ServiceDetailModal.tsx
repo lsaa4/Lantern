@@ -100,7 +100,7 @@ function AlistStats({ detail }: { detail: ServiceDetail }) {
       <div className="bg-gray-50/50 dark:bg-background/50 rounded-xl p-3 space-y-0">
         <DetailRow label="版本" value={detail.version} icon={<Info size={12} />} />
         <DetailRow label="存储数量" value={detail.storages} icon={<HardDrive size={12} />} />
-        <DetailRow label="文件总数" value={detail.totalFiles.toLocaleString()} icon={<FolderOpen size={12} />} />
+        <DetailRow label="文件总数" value={(detail.totalFiles || 0).toLocaleString()} icon={<FolderOpen size={12} />} />
       </div>
     </div>
   );

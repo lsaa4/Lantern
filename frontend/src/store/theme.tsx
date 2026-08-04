@@ -49,8 +49,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // 本地已有主题记录时跳过；无记录才拉取后端 ui.theme
     try {
-      if (!localStorage.getItem(THEME_STORAGE_KEY)) return;
+      if (localStorage.getItem(THEME_STORAGE_KEY)) return;
     } catch {}
     if (userToggledRef.current) return;
     api.get('/settings')

@@ -1,7 +1,7 @@
 import initSqlJs from 'sql.js';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { mkdirSync, existsSync, writeFileSync, readFileSync } from 'fs';
+import { mkdirSync, existsSync, writeFileSync, readFileSync, renameSync } from 'fs';
 import { createConnection } from 'net';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -223,7 +223,17 @@ function saveDb() {
   if (!db) return;
   const data = db.export();
   const buffer = Buffer.from(data);
-  writeFileSync(dbPath, buffer);
+  // 原子写入：先写临时文件再 rename，防止写一半崩溃导致 DB 损坏
+  const tmpPath = dbPath + '.tmp';
+  try {
+    writeFileSync(tmpPath, buffer);
+    renameSync(tmpPath, dbPath);
+  } catch (e) {
+    try { writeFileSync(dbPath, buffer); } catch (e2) {
+      console.error('saveDb failed:', e2);
+      throw e2;
+    }
+  }
 }
 
 // Deferred save: batches writes within 200ms window

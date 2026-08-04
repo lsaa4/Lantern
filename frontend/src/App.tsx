@@ -22,14 +22,21 @@ const MikanPage = lazy(() => import('./pages/Mikan'));
 
 const AUTH_TOKEN_KEY = 'lantern_auth_token';
 
+function decodeJwtPayload(token: string): any {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  // JWT payload 是 base64url（-/_ 代替 +/），先还原再补 padding
+  let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+  while (base64.length % 4 !== 0) base64 += '=';
+  return JSON.parse(atob(base64));
+}
+
 function getTokenExpiryMs(): number | null {
   try {
     const token = localStorage.getItem(AUTH_TOKEN_KEY);
     if (!token) return null;
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(atob(parts[1]));
-    if (!payload.exp) return null;
+    const payload = decodeJwtPayload(token);
+    if (!payload?.exp) return null;
     return payload.exp;
   } catch {
     return null;
@@ -114,7 +121,16 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
 }
 
 export default function App() {
-  const [authed, setAuthed] = useState(() => isAuthenticated());
+  // 初始化时同步解析 token exp：已过期立即视为未登录（跳登录页）
+  const [authed, setAuthed] = useState(() => {
+    if (!isAuthenticated()) return false;
+    const exp = getTokenExpiryMs();
+    if (exp && Date.now() >= exp) {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      return false;
+    }
+    return true;
+  });
 
   useEffect(() => {
     setAuthed(isAuthenticated());

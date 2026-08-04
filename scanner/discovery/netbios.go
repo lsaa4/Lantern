@@ -141,6 +141,13 @@ func parseNBNSResponse(data []byte) string {
 		return ""
 	}
 
+	// RFC 1002 Node Status Response 数据区前 24 字节是 node statistics，
+	// 其后才是 1 字节名称数 + 名称表，必须跳过避免解析错位
+	offset += 24
+	if offset >= len(data) {
+		return ""
+	}
+
 	// Number of names
 	numNames := int(data[offset])
 	offset++

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { queryAll, queryOne, runSql, saveDbNow, tcpProbe } from '../db.js';
 import { encrypt, decrypt } from '../crypto.js';
+import { storageAuthMiddleware } from '../auth.js';
 import http from 'http';
 import https from 'https';
 import fs from 'fs';
@@ -58,7 +59,8 @@ router.get('/connections', (req, res) => {
     }));
     res.json({ connections: list });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -80,7 +82,8 @@ router.post('/connections/auto', (req, res) => {
     if (row) row.secret = row.secret ? '••••••••' : '';
     res.json({ connection: row, created: true });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -98,7 +101,8 @@ router.post('/connections', (req, res) => {
     if (row) row.secret = row.secret ? '••••••••' : '';
     res.json({ connection: row });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -126,7 +130,8 @@ router.patch('/connections/:id', (req, res) => {
     if (row) row.secret = row.secret ? '••••••••' : '';
     res.json({ connection: row });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -139,7 +144,8 @@ router.delete('/connections/:id', (req, res) => {
     saveDbNow();
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -177,7 +183,8 @@ router.post('/connections/:id/test', async (req, res) => {
     runSql('UPDATE aria2_connections SET last_used = datetime(\'now\',\'localtime\') WHERE id = ?', [id]);
     res.json({ reachable: true, version });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
@@ -185,7 +192,7 @@ router.post('/connections/:id/test', async (req, res) => {
 // Lists subdirectories of a given path for the "browse" button in AddTaskModal.
 // On Windows with empty path, returns drive letters.
 
-router.get('/browse-dir', (req, res) => {
+router.get('/browse-dir', storageAuthMiddleware, (req, res) => {
   try {
     const reqPath = String(req.query.path || '');
 
@@ -226,11 +233,45 @@ router.get('/browse-dir', (req, res) => {
     entries.sort((a, b) => a.name.localeCompare(b.name));
     res.json({ path: safePath, entries });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] error:', e.message);
+    res.status(500).json({ error: '操作失败，请查看服务端日志' });
   }
 });
 
 // ── RPC Proxy ─────────────────────────────────────────────────
+// 方法白名单：仅放行前端 UI 需要的安全方法，防止 SSRF / 任意路径写文件
+const ARIA2_ALLOWED_METHODS = new Set([
+  'aria2.addUri', 'aria2.addTorrent', 'aria2.remove', 'aria2.forceRemove',
+  'aria2.pause', 'aria2.unpause', 'aria2.pauseAll', 'aria2.unpauseAll',
+  'aria2.tellStatus', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellStopped',
+  'aria2.getVersion', 'aria2.getGlobalStat', 'aria2.getSessionInfo',
+  'aria2.changeGlobalOption', 'aria2.getOption', 'aria2.changeOption',
+  'aria2.getFiles', 'aria2.getPeers', 'aria2.getUris',
+]);
+
+function sanitizeAria2Params(params, method) {
+  if (!Array.isArray(params)) return null;
+  const sanitized = params.map((p) => {
+    if (p && typeof p === 'object' && !Array.isArray(p)) {
+      const out = {};
+      for (const [k, v] of Object.entries(p)) {
+        // dir/out 等路径选项：限制在常见下载目录内（拒绝绝对路径与盘符）
+        if ((k === 'dir' || k === 'out' || k === 'save-path') && typeof v === 'string') {
+          const norm = v.replace(/\//g, '\\');
+          if (norm.startsWith('\\') || /^[a-zA-Z]:/.test(norm) || norm.includes('..')) {
+            continue; // 丢弃危险路径选项
+          }
+          out[k] = v;
+          continue;
+        }
+        out[k] = v;
+      }
+      return out;
+    }
+    return p;
+  });
+  return sanitized;
+}
 
 router.post('/connections/:id/rpc', async (req, res) => {
   try {
@@ -241,23 +282,31 @@ router.post('/connections/:id/rpc', async (req, res) => {
     const { method, params = [] } = req.body;
     if (!method) return res.status(400).json({ error: 'method is required' });
 
-    // Inject RPC secret token
-    const effectiveParams = [...params];
-    if (conn.secret) {
-      const sec = decrypt(conn.secret);
-      effectiveParams.unshift(`token:${sec}`);
-    }
-
-    // Support batch: if method is an array, build array of requests
     const isBatch = req.body.batch || (req.body.requests && Array.isArray(req.body.requests));
     let reqBody;
     if (isBatch && req.body.requests) {
-      reqBody = req.body.requests.map((r, i) => {
-        const p = [...(r.params || [])];
+      const reqs = [];
+      for (const r of req.body.requests) {
+        if (!r.method || !ARIA2_ALLOWED_METHODS.has(r.method)) {
+          return res.status(400).json({ error: `method not allowed: ${r.method}` });
+        }
+        const sp = sanitizeAria2Params(r.params, r.method);
+        if (!sp) return res.status(400).json({ error: 'invalid params' });
+        const p = [...sp];
         if (conn.secret) p.unshift(`token:${decrypt(conn.secret)}`);
-        return { jsonrpc: '2.0', id: r.id || String(i), method: r.method, params: p };
-      });
+        reqs.push({ jsonrpc: '2.0', id: r.id || String(reqs.length + 1), method: r.method, params: p });
+      }
+      reqBody = reqs;
     } else {
+      if (!ARIA2_ALLOWED_METHODS.has(method)) {
+        return res.status(400).json({ error: `method not allowed: ${method}` });
+      }
+      const sp = sanitizeAria2Params(params, method);
+      if (!sp) return res.status(400).json({ error: 'invalid params' });
+      const effectiveParams = [...sp];
+      if (conn.secret) {
+        effectiveParams.unshift(`token:${decrypt(conn.secret)}`);
+      }
       reqBody = { jsonrpc: '2.0', id: req.body.id || '1', method, params: effectiveParams };
     }
 
@@ -273,7 +322,8 @@ router.post('/connections/:id/rpc', async (req, res) => {
 
     res.json({ statusCode: resp.statusCode, data: parsed });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[aria2] rpc error:', e.message);
+    res.status(500).json({ error: 'RPC 请求失败，请查看服务端日志' });
   }
 });
 

@@ -61,17 +61,38 @@ function defaultShell() {
 
 const sessions = new Map();
 const MAX_SCROLLBACK = 256 * 1024;
+const MAX_SESSIONS = 32;
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
-function createSession({ name, cols, rows, cwd } = {}) {
+// 定期清理空闲会话（30 分钟无输入）
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of sessions) {
+    if (now - (s.lastActive || s.createdAt) > SESSION_IDLE_TIMEOUT_MS) {
+      console.log(`[terminal] Closing idle session ${id} (${s.name})`);
+      closeSession(s);
+    }
+  }
+}, 10 * 60 * 1000).unref();
+
+function createSession({ name, cols, rows, cwd, owner } = {}) {
+  if (sessions.size >= MAX_SESSIONS) {
+    const e = new Error('终端会话数量已达上限，请先关闭其他会话');
+    e.spawnFailed = true;
+    throw e;
+  }
   const id = randomUUID();
   const { cmd, args, env, cwd: defCwd } = defaultShell();
   console.log(`[terminal] Spawning shell: ${cmd} ${args.join(' ')} (cwd: ${cwd || defCwd})`);
+  // cols/rows 类型与上限钳制（与 resize 一致），spawn 与 session 共用同一值
+  const effCols = Number.isInteger(cols) && cols >= 10 && cols <= 500 ? cols : DEFAULT_COLS;
+  const effRows = Number.isInteger(rows) && rows >= 5 && rows <= 200 ? rows : DEFAULT_ROWS;
   let ptyProcess;
   try {
     ptyProcess = spawn(cmd, args, {
       name: 'xterm-256color',
-      cols: cols || DEFAULT_COLS,
-      rows: rows || DEFAULT_ROWS,
+      cols: effCols,
+      rows: effRows,
       cwd: cwd || defCwd,
       env,
     });
@@ -90,9 +111,11 @@ function createSession({ name, cols, rows, cwd } = {}) {
     pty: ptyProcess,
     name: name || nextName(),
     createdAt: Date.now(),
-    cols: cols || DEFAULT_COLS,
-    rows: rows || DEFAULT_ROWS,
+    lastActive: Date.now(),
+    cols: effCols,
+    rows: effRows,
     viewers: new Set(),
+    owner,
     scrollback: '',
   };
   sessions.set(id, session);
@@ -158,23 +181,27 @@ export function attachTerminal(server) {
 
       switch (parsed.type) {
         case 'list': {
-          send(ws, { type: 'sessions', list: [...sessions.values()].map(sessionMeta) });
+          // 仅返回当前 ws 创建的会话，避免枚举他人会话
+          send(ws, { type: 'sessions', list: [...sessions.values()].filter(s => s.owner === ws).map(sessionMeta) });
           break;
         }
         case 'create': {
           let session;
           try {
-            session = createSession({ name: parsed.name, cols: parsed.cols, rows: parsed.rows, cwd: parsed.cwd });
+            session = createSession({ name: parsed.name, cols: parsed.cols, rows: parsed.rows, cwd: parsed.cwd, owner: ws });
           } catch (err) {
             send(ws, { type: 'error', message: err.message || 'PTY spawn failed' });
             break;
           }
+          mySessions.add(session.id);
           send(ws, { type: 'created', sessionId: session.id, name: session.name, cols: session.cols, rows: session.rows });
           break;
         }
         case 'attach': {
           const session = sessions.get(parsed.sessionId);
           if (!session) { send(ws, { type: 'error', message: '会话不存在', sessionId: parsed.sessionId }); break; }
+          // 仅允许会话创建者 attach，防止跨用户会话窃取/注入
+          if (session.owner !== ws) { send(ws, { type: 'error', message: '无权访问该会话', sessionId: parsed.sessionId }); break; }
           const sb = session.scrollback;
           attachViewer(session, ws);
           mySessions.add(session.id);
@@ -188,31 +215,36 @@ export function attachTerminal(server) {
         }
         case 'input': {
           const session = sessions.get(parsed.sessionId);
-          if (session) {
-            try { session.pty.write(parsed.data); } catch (e) { console.error('[terminal] pty.write error:', e.message); }
-          } else {
+          if (!session) {
             console.warn('[terminal] input for unknown session:', parsed.sessionId?.slice(0, 8));
+            break;
           }
+          // 仅允许会话创建者输入；消息限长防内存压力
+          if (session.owner !== ws) { send(ws, { type: 'error', message: '无权操作该会话', sessionId: parsed.sessionId }); break; }
+          const data = typeof parsed.data === 'string' ? parsed.data.slice(0, 64 * 1024) : '';
+          session.lastActive = Date.now();
+          try { session.pty.write(data); } catch (e) { console.error('[terminal] pty.write error:', e.message); }
           break;
         }
         case 'resize': {
           const session = sessions.get(parsed.sessionId);
-          if (session) {
-            const c = parsed.cols || session.cols;
-            const r = parsed.rows || session.rows;
-            session.cols = c; session.rows = r;
-            try { session.pty.resize(c, r); } catch {}
-          }
+          if (!session) break;
+          if (session.owner !== ws) { send(ws, { type: 'error', message: '无权操作该会话', sessionId: parsed.sessionId }); break; }
+          // 参数类型与上限钳制
+          const c = Number.isInteger(parsed.cols) && parsed.cols >= 10 && parsed.cols <= 500 ? parsed.cols : session.cols;
+          const r = Number.isInteger(parsed.rows) && parsed.rows >= 5 && parsed.rows <= 200 ? parsed.rows : session.rows;
+          session.cols = c; session.rows = r;
+          try { session.pty.resize(c, r); } catch {}
           break;
         }
         case 'close': {
           const session = sessions.get(parsed.sessionId);
-          if (session) {
-            detachViewer(session, ws);
-            mySessions.delete(session.id);
-            closeSession(session);
-            send(ws, { type: 'closed', sessionId: parsed.sessionId });
-          }
+          if (!session) break;
+          if (session.owner !== ws) { send(ws, { type: 'error', message: '无权操作该会话', sessionId: parsed.sessionId }); break; }
+          detachViewer(session, ws);
+          mySessions.delete(session.id);
+          closeSession(session);
+          send(ws, { type: 'closed', sessionId: parsed.sessionId });
           break;
         }
         default: break;
@@ -222,7 +254,13 @@ export function attachTerminal(server) {
     const onWsClose = () => {
       for (const id of mySessions) {
         const session = sessions.get(id);
-        if (session) detachViewer(session, ws);
+        if (!session) continue;
+        detachViewer(session, ws);
+        // 创建者断线且无其他 viewer：关闭会话（杀 PTY），防止泄漏
+        if (session.owner === ws && session.viewers.size === 0) {
+          console.log(`[terminal] Closing session ${id} (owner disconnected)`);
+          closeSession(session);
+        }
       }
       mySessions.clear();
     };

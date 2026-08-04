@@ -1388,25 +1388,37 @@ function pingSweepSubnets(subnets, timeout, concurrency) {
   });
 }
 
+// 扫描互斥锁：手动扫描与定时扫描不可并发，防止 offline 误判与通知风暴
+let scanInProgress = false;
+
 export async function scanLAN() {
-  const engine = getSetting('scan.engine') || 'go';
-  if (engine === 'python') {
-    try {
-      return await scanLANPython();
-    } catch (e) {
-      console.error('Python scanner failed, falling back to native:', e.message);
-      return await scanLANNative();
-    }
+  if (scanInProgress) {
+    console.warn('[scan] Scan already in progress, skipping concurrent request');
+    return { skipped: true };
   }
-  if (engine === 'go') {
-    try {
-      return await scanLANGo();
-    } catch (e) {
-      console.error('Go scanner failed, falling back to native:', e.message);
-      return await scanLANNative();
+  scanInProgress = true;
+  try {
+    const engine = getSetting('scan.engine') || 'go';
+    if (engine === 'python') {
+      try {
+        return await scanLANPython();
+      } catch (e) {
+        console.error('Python scanner failed, falling back to native:', e.message);
+        return await scanLANNative();
+      }
     }
+    if (engine === 'go') {
+      try {
+        return await scanLANGo();
+      } catch (e) {
+        console.error('Go scanner failed, falling back to native:', e.message);
+        return await scanLANNative();
+      }
+    }
+    return await scanLANNative();
+  } finally {
+    scanInProgress = false;
   }
-  return await scanLANNative();
 }
 
 async function scanLANGo() {
@@ -1885,7 +1897,7 @@ export async function getDeviceDetail(id) {
     is_online: d.is_online,
     first_seen: d.first_seen,
     last_seen: d.last_seen,
-    tags: d.tags ? JSON.parse(d.tags) : [],
+    tags: (() => { try { return d.tags ? JSON.parse(d.tags) : []; } catch { return []; } })(),
     notes: d.notes || '',
     open_ports: openPorts,
     mac_vendor: lookup.vendor,
@@ -1949,6 +1961,19 @@ export function identifyDevice(id, { vendor, deviceType, os, customName, customV
   if (customName) {
     updates.push("custom_name = ?");
     vals.push(customName);
+  }
+  // 手动指定的设备类型 / 系统 / 厂商应优先于自动识别
+  if (deviceType) {
+    updates.push("device_type = ?");
+    vals.push(deviceType);
+  }
+  if (os) {
+    updates.push("os_info = ?");
+    vals.push(os);
+  }
+  if (customVendor) {
+    updates.push("custom_vendor = ?");
+    vals.push(customVendor);
   }
   if (tags && Array.isArray(tags)) {
     updates.push("tags = ?");

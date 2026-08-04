@@ -82,7 +82,7 @@ router.get('/status', async (req, res) => {
       } catch { /* ignore */ }
     }
     res.json({ loggedIn: hasCookie && count > 0, subscriptionCount: count, hasCredentials: hasCookie });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { console.error('[mikan] error:', e.message); res.status(500).json({ error: '操作失败，请查看服务端日志' }); }
 });
 
 // ── Logout: delete cookie file ─────────────────────────────
@@ -94,7 +94,7 @@ router.post('/logout', async (req, res) => {
     const resultsFile = path.resolve(__dirname, '..', '..', '..', 'mikan_results.json');
     if (fs.existsSync(resultsFile)) fs.unlinkSync(resultsFile);
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { console.error('[mikan] error:', e.message); res.status(500).json({ error: '操作失败，请查看服务端日志' }); }
 });
 
 // ── RSS: run Python scanner ────────────────────────────────
@@ -122,7 +122,7 @@ router.get('/qb-instances', (req, res) => {
       id: s.id, name: s.service_name || `qBittorrent @ ${s.device_ip}`,
       host: s.device_ip, port: s.port, protocol: s.protocol, url: s.url,
     })) });
-  } catch (e) { console.error('[mikan] qb-instances error:', e.message); res.status(500).json({ error: e.message }); }
+  } catch (e) { console.error('[mikan] qb-instances error:', e.message); console.error('[mikan] error:', e.message); res.status(500).json({ error: '操作失败，请查看服务端日志' }); }
 });
 
 // ── Download torrent → qBittorrent ─────────────────────────
@@ -130,6 +130,11 @@ router.post('/download', async (req, res) => {
   try {
     const { torrentUrl, qbServiceId, filename } = req.body;
     if (!torrentUrl || !qbServiceId) return res.status(400).json({ error: '缺少参数' });
+
+    // filename 白名单：防 multipart CRLF/字段注入
+    const safeFilename = (typeof filename === 'string' && /^[A-Za-z0-9._-]+$/.test(filename) && filename.length <= 255)
+      ? filename
+      : 'download.torrent';
 
     const svc = queryOne('SELECT * FROM discovered_services WHERE id = ?', [qbServiceId]);
     if (!svc) return res.status(404).json({ error: 'qBittorrent 实例未找到' });
@@ -164,7 +169,7 @@ router.post('/download', async (req, res) => {
 
     const boundary = '----LanternMikan' + Math.random().toString(16).slice(2);
     const multi = Buffer.concat([
-      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="torrents"; filename="${filename || 'download.torrent'}"\r\nContent-Type: application/x-bittorrent\r\n\r\n`),
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="torrents"; filename="${safeFilename}"\r\nContent-Type: application/x-bittorrent\r\n\r\n`),
       torrentData,
       Buffer.from(`\r\n--${boundary}--\r\n`),
     ]);
@@ -177,7 +182,7 @@ router.post('/download', async (req, res) => {
     if (upResp.statusCode === 401 || upResp.statusCode === 403) return res.status(403).json({ error: 'qBittorrent 登录过期', needsQbAuth: true });
     if (upResp.body.includes('Ok.')) return res.json({ success: true });
     return res.status(500).json({ error: upResp.body.slice(0, 200) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { console.error('[mikan] error:', e.message); res.status(500).json({ error: '操作失败，请查看服务端日志' }); }
 });
 
 export default router;

@@ -64,6 +64,14 @@ func main() {
 	subnetStrs := strings.Split(*subnetStr, ",")
 	fmt.Fprintf(os.Stderr, "Scanning %d subnet(s)\n", len(subnetStrs))
 
+	// 并发钳制，防止误传超大值导致 goroutine/socket 耗尽
+	if *concurrency < 1 || *concurrency > 1000 {
+		*concurrency = 300
+	}
+	if *portConc < 1 || *portConc > 200 {
+		*portConc = 50
+	}
+
 	enrich := model.EnrichConfig{
 		PortScan:  *portScan,
 		PortConc:  *portConc,

@@ -5,6 +5,37 @@ import https from 'https';
 
 const router = Router();
 
+// 校验服务主机地址：拒绝明显的危险地址（云元数据/链路本地/全零），
+// 允许私网与回环——本应用核心场景就是局域网/本机服务管理。
+function isDangerousHost(host) {
+  if (!host || typeof host !== 'string') return true;
+  const h = host.trim().toLowerCase();
+  if (h === '0.0.0.0') return true;
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = parseInt(ipv4[1], 10);
+    const b = parseInt(ipv4[2], 10);
+    const c = parseInt(ipv4[3], 10);
+    const d = parseInt(ipv4[4], 10);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    // 169.254.0.0/16 链路本地 + 云元数据 169.254.169.254
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
+
+function validateServiceInput(body) {
+  const errors = [];
+  if (body.port !== undefined) {
+    const p = parseInt(body.port, 10);
+    if (isNaN(p) || p < 1 || p > 65535) errors.push('port 必须是 1-65535 的整数');
+  }
+  if (body.protocol !== undefined && !['http', 'https'].includes(body.protocol)) errors.push('protocol 仅支持 http/https');
+  if (body.api_paths !== undefined && !Array.isArray(body.api_paths)) errors.push('api_paths 必须是数组');
+  if (body.host !== undefined && isDangerousHost(body.host)) errors.push('host 地址不被允许');
+  return errors;
+}
+
 function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', reqBody = null, extraHeaders = {}) {
   return new Promise((resolve) => {
     const mod = protocol === 'https' ? https : http;
@@ -20,11 +51,13 @@ function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', req
       options.headers['Content-Type'] = 'application/json';
       options.headers['Content-Length'] = String(Buffer.byteLength(bodyStr));
     }
+    let settled = false;
+    const done = (result) => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
     const req = mod.request(url, options, (res) => {
       let body = '';
       res.on('data', chunk => { body += chunk; if (body.length > 65536) req.destroy(); });
       res.on('end', () => {
-        resolve({
+        done({
           reachable: true,
           statusCode: res.statusCode,
           headers: res.headers,
@@ -32,9 +65,9 @@ function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', req
         });
       });
     });
-    req.on('error', () => resolve({ reachable: false }));
-    req.on('timeout', () => { req.destroy(); resolve({ reachable: false }); });
-    setTimeout(() => { req.destroy(); resolve({ reachable: false }); }, timeout);
+    req.on('error', () => done({ reachable: false }));
+    req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
+    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout);
     if (reqBody && method === 'POST') {
       req.write(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody));
     }
@@ -58,6 +91,10 @@ router.post('/', (req, res) => {
     const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body;
     if (!name || !host || !port) {
       return res.status(400).json({ error: 'name, host, port are required' });
+    }
+    const inputErrors = validateServiceInput(req.body);
+    if (inputErrors.length) {
+      return res.status(400).json({ error: inputErrors.join('；') });
     }
     runSql(
       `INSERT INTO custom_services (name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes)
@@ -92,6 +129,10 @@ router.patch('/:id', (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Custom service not found' });
 
     const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body;
+    const inputErrors = validateServiceInput(req.body);
+    if (inputErrors.length) {
+      return res.status(400).json({ error: inputErrors.join('；') });
+    }
     runSql(
       `UPDATE custom_services SET
         name = ?, protocol = ?, host = ?, port = ?, base_path = ?,
@@ -202,13 +243,15 @@ router.post('/:id/proxy', async (req, res) => {
       statusCode: response.statusCode,
       headers: Object.fromEntries(
         Object.entries(response.headers || {}).filter(([k]) =>
-          ['content-type', 'content-length', 'server', 'set-cookie', 'location'].includes(k.toLowerCase())
+          // 过滤 set-cookie，防止代理窃取目标服务会话
+          ['content-type', 'content-length', 'server', 'location'].includes(k.toLowerCase())
         )
       ),
       data,
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[custom-services] proxy error:', e.message);
+    res.status(500).json({ error: '代理请求失败，请查看服务端日志' });
   }
 });
 

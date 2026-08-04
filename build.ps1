@@ -1,4 +1,4 @@
-# Build Go Scanner for Lantern
+﻿# Build Go Scanner for Lantern
 # Usage: .\build.ps1
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path

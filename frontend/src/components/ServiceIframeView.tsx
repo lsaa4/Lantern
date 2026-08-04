@@ -151,7 +151,7 @@ export default function ServiceIframeView({ visible, url, title, serviceId, onCl
               key={iframeKey}
               src={url}
               className="w-full h-full border-0"
-              sandbox="allow-scripts allow-forms allow-popups allow-same-origin allow-downloads"
+              sandbox="allow-scripts allow-forms allow-popups allow-downloads"
               onLoad={handleLoad}
               title={title}
             />

@@ -78,6 +78,33 @@ export function checkLoginRateLimit(ip) {
   return { allowed: true };
 }
 
+/** 记录一次失败的登录尝试（仅失败计数，成功登录应调用 resetLoginRateLimit） */
+export function recordLoginFailure(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetTime) {
+    loginAttempts.set(ip, { count: 1, resetTime: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count++;
+  }
+}
+
+/** 登录成功后清零该 IP 的失败计数 */
+export function resetLoginRateLimit(ip) {
+  loginAttempts.delete(ip);
+}
+
+// 定期清理过期的限速条目与 token，防止 Map 无限增长
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of loginAttempts) {
+    if (now > entry.resetTime) loginAttempts.delete(ip);
+  }
+  for (const [token, payload] of validTokens) {
+    if (payload.exp <= now) validTokens.delete(token);
+  }
+}, 60 * 60 * 1000).unref();
+
 function loadOrCreateAuthKey() {
   if (process.env.WINNAS_KEY) return process.env.WINNAS_KEY;
   const keyPath = path.join(__dirname, '..', 'data', '.winnas_key');

@@ -69,7 +69,7 @@ export default function Settings() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url; a.download = `lan-export-${new Date().toISOString().slice(0,10)}.json`;
-      a.click(); URL.revokeObjectURL(url);
+      a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast.success('导出成功');
     } catch { toast.error('导出失败'); }
   };

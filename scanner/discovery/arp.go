@@ -66,6 +66,16 @@ func IPsInSubnet(subnet *net.IPNet) []net.IP {
 		return nil
 	}
 
+	ones, bits := mask.Size()
+	if bits != 32 || ones < 16 {
+		// 拒绝 /16 以下的大网段（/8、/12 等），防内存耗尽 / 扫描风暴
+		return nil
+	}
+	const maxHosts = 4094
+	if (1 << (bits - ones)) - 2 > maxHosts {
+		return nil
+	}
+
 	start := uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
 	m := uint32(mask[0])<<24 | uint32(mask[1])<<16 | uint32(mask[2])<<8 | uint32(mask[3])
 	broadcast := start | ^m
