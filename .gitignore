@@ -69,3 +69,4 @@ Desktop.ini
 
 # ── Scanner build artifacts ──
 scanner/scanner
+dist/**
