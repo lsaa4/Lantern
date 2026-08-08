@@ -36,6 +36,15 @@ function logCrash(label, err) {
 process.on('uncaughtException', (err) => {
   logCrash('uncaughtException', err);
   console.error('[FATAL] uncaughtException:', err.stack || err.message || err);
+
+  // 已知无害的异步错误：net-snmp 在 socket 已关闭后再次 close 时，
+  // 会异步抛出 ERR_SOCKET_DGRAM_NOT_RUNNING。这种错误不影响服务器继续运行，
+  // 不应导致整个进程退出。
+  if (err && (err.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING')) {
+    console.error('[WARN] 已忽略无害错误，服务器继续运行。');
+    return;
+  }
+
   console.error('[FATAL] Process will exit in 1 second. Backend must be restarted.');
   setTimeout(() => { process.exit(1); }, 1000);
 });

@@ -40,8 +40,9 @@ function collectViaSSH(host, port, username, password, privateKey) {
     }
 
     const conn = new SSHClient();
-    // Use more robust commands with fallbacks
-    const cmdStr = [
+
+    // Linux/macOS: robust commands with fallbacks
+    const LINUX_SSH_CMD = [
       'echo "===CPU===" && cat /proc/loadavg 2>/dev/null || echo "0.00 0.00 0.00"',
       'echo "===MODEL===" && (cat /proc/cpuinfo | grep "model name" | head -1 2>/dev/null || cat /proc/cpuinfo | grep "Hardware" | head -1 2>/dev/null || echo ": Unknown")',
       'echo "===CORES===" && (nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)',
@@ -49,26 +50,141 @@ function collectViaSSH(host, port, username, password, privateKey) {
       'echo "===DISK===" && (df -B1 --output=source,target,size,used,avail,pcent 2>/dev/null || df -B1 2>/dev/null | tail -n +2)',
       'echo "===UPTIME===" && cat /proc/uptime 2>/dev/null || echo "0"',
       'echo "===HOSTNAME===" && (hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo "unknown")',
-      'echo "===OS===" && (cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | head -1 || cat /etc/*release 2>/dev/null | grep -m1 PRETTY_NAME || echo "PRETTY_NAME=\"Linux\"")',
+      'echo "===OS===" && (cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | head -1 || cat /etc/*release 2>/dev/null | grep -m1 PRETTY_NAME || echo "PRETTY_NAME=\\"Linux\\"")',
     ].join(' && ');
 
+    // Windows (OpenSSH default shell is cmd.exe): use PowerShell to collect
+    const WINDOWS_SSH_CMD = 'powershell -NoProfile -ExecutionPolicy Bypass -Command ' +
+      '"$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;' +
+      '$cpu=Get-CimInstance Win32_Processor|Select-Object -First 1;$os=Get-CimInstance Win32_OperatingSystem;$boot=$os.LastBootUpTime;$up=(Get-Date)-$boot;' +
+      'Write-Output \'===CPU===\';Write-Output $cpu.Name;' +
+      'Write-Output \'===CORES===\';Write-Output $cpu.NumberOfLogicalProcessors;' +
+      'Write-Output \'===LOAD===\';Write-Output $cpu.LoadPercentage;' +
+      'Write-Output \'===MEM===\';Write-Output ($os.TotalVisibleMemorySize*1024);Write-Output ($os.FreePhysicalMemory*1024);' +
+      'Write-Output \'===DISK===\';Get-CimInstance Win32_LogicalDisk -Filter \'DriveType=3\'|ForEach-Object{Write-Output ($_.DeviceID+\' \'+$_.Size+\' \'+$_.FreeSpace)};' +
+      'Write-Output \'===UPTIME===\';Write-Output ([int]$up.TotalSeconds);' +
+      'Write-Output \'===HOSTNAME===\';Write-Output $env:COMPUTERNAME;' +
+      'Write-Output \'===OS===\';Write-Output $os.Caption"';
+
     conn.on('ready', () => {
-      conn.exec(cmdStr, (err, stream) => {
+      // Probe remote OS: Windows cmd echoes %OS% (Windows_NT), Unix prints uname
+      conn.exec('cmd /c "echo %OS%" 2>nul || uname -s 2>/dev/null', (err, stream) => {
         if (err) { conn.end(); reject(err); return; }
-        let output = '';
-        stream.on('data', (data) => { output += data.toString(); });
-        stream.stderr.on('data', (data) => { output += data.toString(); });
+        let probe = '';
+        stream.on('data', (data) => { probe += data.toString(); });
+        stream.stderr.on('data', (data) => { probe += data.toString(); });
         stream.on('close', () => {
-          conn.end();
-          try { resolve(parseSSHOutput(output)); }
-          catch (e) { reject(e); }
+          const isWindows = probe.includes('Windows');
+          const cmdStr = isWindows ? WINDOWS_SSH_CMD : LINUX_SSH_CMD;
+          conn.exec(cmdStr, (err2, stream2) => {
+            if (err2) { conn.end(); reject(err2); return; }
+            let output = '';
+            stream2.on('data', (data) => { output += data.toString(); });
+            stream2.stderr.on('data', (data) => { output += data.toString(); });
+            stream2.on('close', () => {
+              conn.end();
+              try {
+                resolve(isWindows ? parseWinSSHOutput(output) : parseSSHOutput(output));
+              } catch (e) { reject(e); }
+            });
+          });
         });
       });
     });
-    conn.on('error', (err) => reject(err));
+    conn.on('error', (err) => {
+      if (err && (err.level === 'client-authentication' || /authentication/i.test(err.message || ''))) {
+        reject(new Error(`SSH 认证失败：用户名或密码/私钥不正确（${err.message}）`));
+      } else {
+        reject(err);
+      }
+    });
     conn.on('timeout', () => { conn.end(); reject(new Error('SSH连接超时')); });
     conn.connect(config);
   });
+}
+
+function parseWinSSHOutput(output) {
+  const lines = output.split('\n');
+  const result = {
+    cpu: { loadAvg: '', model: '', cores: 0, usagePercent: 0 },
+    memory: { total: 0, used: 0, free: 0, percent: 0, totalFormatted: '', usedFormatted: '', freeFormatted: '' },
+    disks: [],
+    uptime: { seconds: 0, label: '' },
+    hostname: '',
+    osName: '',
+  };
+
+  let section = '';
+  let memTotal = 0;
+  let memFree = 0;
+  let uptimeSeconds = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed === '===CPU===') { section = 'cpu'; continue; }
+    if (trimmed === '===CORES===') { section = 'cores'; continue; }
+    if (trimmed === '===LOAD===') { section = 'load'; continue; }
+    if (trimmed === '===MEM===') { section = 'mem'; continue; }
+    if (trimmed === '===DISK===') { section = 'disk'; continue; }
+    if (trimmed === '===UPTIME===') { section = 'uptime'; continue; }
+    if (trimmed === '===HOSTNAME===') { section = 'hostname'; continue; }
+    if (trimmed === '===OS===') { section = 'os'; continue; }
+    if (!trimmed) continue;
+
+    if (section === 'cpu') result.cpu.model = trimmed;
+    else if (section === 'cores') result.cpu.cores = parseInt(trimmed, 10) || 0;
+    else if (section === 'load') result.cpu.usagePercent = parseInt(trimmed, 10) || 0;
+    else if (section === 'mem') {
+      // Two lines: total bytes, then free bytes
+      if (!memTotal) memTotal = parseInt(trimmed, 10) || 0;
+      else memFree = parseInt(trimmed, 10) || 0;
+    }
+    else if (section === 'disk') {
+      const parts = trimmed.split(/\s+/);
+      if (parts.length >= 3) {
+        const total = parseInt(parts[1], 10) || 0;
+        const free = parseInt(parts[2], 10) || 0;
+        const used = Math.max(total - free, 0);
+        if (total > 0) {
+          result.disks.push({
+            drive: parts[0], label: parts[0],
+            total, used, free,
+            percent: total > 0 ? Math.round((used / total) * 100) : 0,
+            totalFormatted: fmtBytes(total),
+            usedFormatted: fmtBytes(used),
+            freeFormatted: fmtBytes(free),
+          });
+        }
+      }
+    }
+    else if (section === 'uptime') {
+      uptimeSeconds = parseFloat(trimmed);
+      if (!isNaN(uptimeSeconds)) {
+        result.uptime = {
+          seconds: uptimeSeconds,
+          days: Math.floor(uptimeSeconds / 86400),
+          hours: Math.floor((uptimeSeconds % 86400) / 3600),
+          minutes: Math.floor((uptimeSeconds % 3600) / 60),
+          label: `${Math.floor(uptimeSeconds / 86400)}天 ${Math.floor((uptimeSeconds % 86400) / 3600)}小时 ${Math.floor((uptimeSeconds % 3600) / 60)}分钟`,
+        };
+      }
+    }
+    else if (section === 'hostname') result.hostname = trimmed;
+    else if (section === 'os') result.osName = trimmed;
+  }
+
+  if (memTotal > 0) {
+    const used = Math.max(memTotal - memFree, 0);
+    result.memory = {
+      total: memTotal, used, free: memFree,
+      percent: memTotal > 0 ? Math.round((used / memTotal) * 100) : 0,
+      totalFormatted: fmtBytes(memTotal),
+      usedFormatted: fmtBytes(used),
+      freeFormatted: fmtBytes(memFree),
+    };
+  }
+
+  return result;
 }
 
 function parseSSHOutput(output) {
@@ -433,13 +549,24 @@ function parseWMICollect(output, host) {
 function collectViaSNMP(host, community) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let closed = false;
     let session;
     const SNMP_TIMEOUT_MS = 20000;
+
+    // Safe close: guard against double-close. net-snmp's close() triggers
+    // cancelRequests(), which re-invokes our pending callbacks with an error;
+    // if those callbacks call close() again, the already-closed dgram socket
+    // throws ERR_SOCKET_DGRAM_NOT_RUNNING asynchronously (uncaughtException).
+    const safeClose = () => {
+      if (closed) return;
+      closed = true;
+      try { if (session) session.close(); } catch {}
+    };
 
     const overallTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { session.close(); } catch {}
+      safeClose();
       reject(new Error('SNMP: 采集超时'));
     }, SNMP_TIMEOUT_MS);
 
@@ -466,7 +593,7 @@ function collectViaSNMP(host, community) {
     ];
 
     session.get(scalarOids, (error, varbinds) => {
-      if (error) { session.close(); done(error); return; }
+      if (error) { safeClose(); done(error); return; }
 
       const result = {
         hostname: '',
@@ -523,7 +650,7 @@ function collectViaSNMP(host, community) {
         // === Phase 3: Get memory/storage via hrStorage ===
         // hrStorageTable (1.3.6.1.2.1.25.2.3.1) - walk to find RAM and disk storage
         session.walk('1.3.6.1.2.1.25.2.3.1', 8, (walkErr2, storageEntries) => {
-          session.close();
+          safeClose();
 
           // hrStorageEntry fields:
           // .1 = hrStorageIndex, .2 = hrStorageType, .3 = hrStorageDescr
@@ -604,7 +731,7 @@ function collectViaSNMP(host, community) {
             }
           }
 
-          session.close();
+          safeClose();
           done(null, result);
         });
       });
@@ -641,6 +768,9 @@ export async function collectMonitoringData(device, config, localInfo) {
 
   switch (method) {
     case 'ssh':
+      if (!password && !privateKey && !username) {
+        throw new Error('未配置 SSH 凭证：请在"采集配置"中填写用户名和密码（或私钥）');
+      }
       return await sshMethod();
     case 'wmi':
       return await wmiMethod();
