@@ -165,8 +165,8 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
   ] as const;
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} size="2xl" className="bg-white dark:bg-content1 max-h-[85vh]">
-      <ModalContent>
+    <Modal isOpen={isOpen} onClose={onClose} size="2xl" className="bg-white dark:bg-content1 max-h-[80vh]">
+      <ModalContent className="max-h-[80vh]">
         <ModalHeader>
           <div className="flex items-center gap-3">
             {detail && <VendorLogo vendor={detail.custom_vendor || detail.vendor} size={22} />}
@@ -190,7 +190,7 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
             <div className="flex justify-center py-12"><Spinner size="lg" color="primary" /></div>
           ) : detail ? (
             <>
-              <div className="flex gap-1 mb-4 overflow-x-auto pb-1">
+              <div className="flex gap-1 mb-4 overflow-x-auto pb-1 sticky top-0 z-10 -mx-4 px-4 pt-1 pb-2 bg-white dark:bg-content1">
                 {tabs.map(t => (
                   <Chip key={t.key} size="sm" variant={tab === t.key ? 'solid' : 'flat'}
                     color={tab === t.key ? 'primary' : 'default'}

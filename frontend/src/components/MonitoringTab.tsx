@@ -1,15 +1,16 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Button } from '@heroui/button';
 import { Card, CardBody } from '@heroui/card';
 import { Chip } from '@heroui/chip';
 import { Input } from '@heroui/input';
 import { Spinner } from '@heroui/spinner';
+import { Switch } from '@heroui/switch';
 import toast from 'react-hot-toast';
 import {
   Cpu, MemoryStick, HardDrive, Clock,
   Server, Zap, Settings, Wifi, Monitor,
-  Check, Info, Smartphone, Tablet,
+  Check, Info, Smartphone, Tablet, Timer, Gauge,
 } from 'lucide-react';
 import {
   fetchMonitoringConfig, saveMonitoringConfig,
@@ -57,7 +58,68 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
   const [password, setPassword] = useState('');
   const [snmpCommunity, setSnmpCommunity] = useState('public');
 
+  // ── 自动采集频率 ──────────────────────────────
   const isPassiveDevice = ['phone', 'tablet', 'watch', 'smart', 'gaming', 'iot'].includes(deviceType || '');
+  const [autoCollect, setAutoCollect] = useState(true);       // 自动采集开关（默认开启，1s 一次）
+  const [intervalSec, setIntervalSec] = useState(1);          // 采集间隔（秒），默认 1s
+  const [intervalInput, setIntervalInput] = useState('1');
+  const [isCustomInterval, setIsCustomInterval] = useState(false);
+  const [showAutoPanel, setShowAutoPanel] = useState(false);
+  const [lastAutoError, setLastAutoError] = useState<string | null>(null);
+  const collectingRef = useRef(false);
+  const INTERVAL_PRESETS = [0.5, 1, 2, 5, 10, 30, 60];
+
+  // 配置变化自动保存（防抖 500ms）：即使不点"保存并采集"，
+  // 自动采集也会使用 UI 中的最新凭证
+  useEffect(() => {
+    if (loading) return; // 初次加载不触发
+    const t = setTimeout(() => {
+      saveMonitoringConfig(deviceId, {
+        method: method as any,
+        ssh_port: parseInt(sshPort) || 22,
+        username,
+        password,
+        snmp_community: snmpCommunity,
+        enabled: 1,
+      }).catch(() => { /* 静默，采集时会再报错 */ });
+    }, 500);
+    return () => clearTimeout(t);
+  }, [method, sshPort, username, password, snmpCommunity, deviceId, loading]);
+
+  // 自动采集定时器：动态跟随 autoCollect / intervalSec，防止上一次未完成时并发采集
+  useEffect(() => {
+    if (!autoCollect || isPassiveDevice) return;
+    const ms = Math.max(500, Math.round(intervalSec * 1000));
+    const timer = setInterval(async () => {
+      if (collectingRef.current) return;
+      collectingRef.current = true;
+      try {
+        const result = await collectMonitoringData(deviceId);
+        setLastAutoError(null);
+        if (result.data?._passive) {
+          setPassiveData(result.data);
+          setData(null);
+        } else {
+          setData(result.data);
+          setPassiveData(null);
+          setLastCollected(result.timestamp);
+        }
+      } catch (e: any) {
+        // 自动采集失败也要可见，避免"不生效"的困惑
+        setLastAutoError(e?.response?.data?.error || e?.message || '采集失败');
+      }
+      finally { collectingRef.current = false; }
+    }, ms);
+    return () => clearInterval(timer);
+  }, [autoCollect, intervalSec, deviceId, isPassiveDevice]);
+
+  const applyInterval = (val: number) => {
+    if (isNaN(val)) return;
+    const clamped = Math.max(0.5, val); // 最快 0.5s，最慢无上限
+    setIntervalSec(clamped);
+    setIntervalInput(String(clamped));
+    setIsCustomInterval(!INTERVAL_PRESETS.includes(clamped));
+  };
 
   useEffect(() => {
     loadConfig();
@@ -90,6 +152,7 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
 
   const handleCollect = async () => {
     setCollecting(true);
+    collectingRef.current = true;
     try {
       await saveMonitoringConfig(deviceId, {
         method: method as any,
@@ -114,6 +177,7 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
       toast.error(e?.response?.data?.error || '采集失败');
     } finally {
       setCollecting(false);
+      collectingRef.current = false;
     }
   };
 
@@ -233,9 +297,15 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
               </CardBody>
             </Card>
           ) : (
-            <div className="flex gap-2">
+            <div className="flex gap-2 flex-wrap items-center">
               <Button size="sm" variant="flat" startContent={<Settings size={14} />}
                 onPress={() => setShowConfig(true)}>采集配置</Button>
+              <Button size="sm" variant="flat"
+                color={autoCollect ? 'success' : 'default'}
+                startContent={autoCollect ? <Gauge size={14} /> : <Timer size={14} />}
+                onPress={() => setShowAutoPanel(!showAutoPanel)}>
+                自动采集{autoCollect ? ` (${intervalSec}s)` : ''}
+              </Button>
               <Button size="sm" color="primary"
                 startContent={collecting ? <Spinner size="sm" color="white" /> : <Zap size={14} />}
                 isDisabled={collecting}
@@ -245,6 +315,65 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
                 {collecting ? '采集中...' : '立即采集'}
               </Button>
             </div>
+          )}
+
+          {showAutoPanel && (
+            <Card className="bg-white/80 dark:bg-content1/80" radius="lg">
+              <CardBody className="p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-primary-900 dark:text-white flex items-center gap-2">
+                    <Timer size={14} /> 自动采集
+                  </h4>
+                  <Switch size="sm" isSelected={autoCollect} onValueChange={setAutoCollect}
+                    classNames={{ label: 'text-xs text-gray-500' }}>
+                    {autoCollect ? '已开启' : '已关闭'}
+                  </Switch>
+                </div>
+                {lastAutoError && (
+                  <div className="text-[10px] text-red-500 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg px-3 py-2">
+                    <span className="font-semibold">上次自动采集失败：</span>{lastAutoError}
+                  </div>
+                )}
+                {autoCollect && (
+                  <>
+                    <p className="text-[10px] text-gray-400 flex items-center gap-1">
+                      <Info size={10} />
+                      每 <span className="font-mono text-primary-600 dark:text-primary font-semibold">{intervalSec}s</span> 自动采集一次（最快 0.5s，无上限）
+                    </p>
+                    <div className="flex gap-1 flex-wrap">
+                      {INTERVAL_PRESETS.map(p => (
+                        <Chip key={p} size="sm"
+                          variant={!isCustomInterval && intervalSec === p ? 'solid' : 'flat'}
+                          color={!isCustomInterval && intervalSec === p ? 'primary' : 'default'}
+                          className="cursor-pointer"
+                          onClick={() => applyInterval(p)}
+                        >{p}s</Chip>
+                      ))}
+                      <Chip size="sm"
+                        variant={isCustomInterval ? 'solid' : 'flat'}
+                        color={isCustomInterval ? 'primary' : 'default'}
+                        className="cursor-pointer"
+                        onClick={() => setIsCustomInterval(true)}
+                      >自定义</Chip>
+                    </div>
+                    {isCustomInterval && (
+                      <div className="flex items-center gap-2">
+                        <Input size="sm" type="number" min={0.5} step={0.1}
+                          value={intervalInput}
+                          onChange={e => setIntervalInput(e.target.value)}
+                          onBlur={() => applyInterval(parseFloat(intervalInput))}
+                          onKeyDown={e => { if (e.key === 'Enter') applyInterval(parseFloat(intervalInput)); }}
+                          className="w-32"
+                          endContent={<span className="text-xs text-gray-400">秒</span>}
+                        />
+                        <Button size="sm" variant="flat" onPress={() => applyInterval(parseFloat(intervalInput))}>应用</Button>
+                        <p className="text-[10px] text-gray-400">最小 0.5，任意大数值均可</p>
+                      </div>
+                    )}
+                  </>
+                )}
+              </CardBody>
+            </Card>
           )}
 
           {data && (
