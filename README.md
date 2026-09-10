@@ -55,7 +55,7 @@ lantern/
 │   │   ├── monitoring.js # SSH/WMI/SNMP 监控
 │   │   ├── notifier.js   # WebPush + webhook
 │   │   └── ...
-│   └── data/         # 运行时数据（已 gitignore）
+│   └── data/         # 运行时数据
 ├── frontend/         # 前端 (React + Vite + TypeScript + Tailwind)
 │   ├── src/          # React 组件、页面、状态管理
 │   └── dist/         # 生产构建产物
