@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, useCallback, useRef, type ReactNode } from 'react';
-import { api } from './api';
+import { api, isAuthenticated } from './api';
 import { defaultTokens, type ThemeTokens } from '../theme/default-tokens';
 import { applyTokens, cacheTokens, getCachedTokens } from '../theme/apply-tokens';
 
@@ -49,29 +49,35 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    // 本地已有主题记录时跳过；无记录才拉取后端 ui.theme
-    try {
-      if (localStorage.getItem(THEME_STORAGE_KEY)) return;
-    } catch {}
-    if (userToggledRef.current) return;
-    api.get('/settings')
-      .then(({ data }) => {
-        if (userToggledRef.current) return;
-        const saved = data['ui.theme'];
-        const customTokens = data['ui.theme.tokens'];
-        if (customTokens && typeof customTokens === 'object') {
-          const merged = {
-            light: { ...defaultTokens.light, ...(customTokens.light || {}) },
-            dark: { ...defaultTokens.dark, ...(customTokens.dark || {}) },
-          };
-          cacheTokens(merged);
-        }
-        if (saved === 'dark' || saved === 'light') {
-          setThemeState(saved);
-          applyTheme(saved);
-        }
-      })
-      .catch(() => {});
+    const syncFromServer = () => {
+      if (!isAuthenticated()) return;
+      // 本地已有主题记录时跳过；无记录才拉取后端 ui.theme
+      try {
+        if (localStorage.getItem(THEME_STORAGE_KEY)) return;
+      } catch {}
+      if (userToggledRef.current) return;
+      api.get('/settings')
+        .then(({ data }) => {
+          if (userToggledRef.current) return;
+          const saved = data['ui.theme'];
+          const customTokens = data['ui.theme.tokens'];
+          if (customTokens && typeof customTokens === 'object') {
+            const merged = {
+              light: { ...defaultTokens.light, ...(customTokens.light || {}) },
+              dark: { ...defaultTokens.dark, ...(customTokens.dark || {}) },
+            };
+            cacheTokens(merged);
+          }
+          if (saved === 'dark' || saved === 'light') {
+            setThemeState(saved);
+            applyTheme(saved);
+          }
+        })
+        .catch(() => {});
+    };
+    syncFromServer();
+    window.addEventListener('auth:login', syncFromServer);
+    return () => window.removeEventListener('auth:login', syncFromServer);
   }, [applyTheme]);
 
   const setTheme = useCallback((t: Theme) => {

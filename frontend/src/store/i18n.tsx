@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
-import { api } from './api';
+import { api, isAuthenticated } from './api';
 
 type Lang = 'zh' | 'en';
 
@@ -261,14 +261,20 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>('zh');
 
   useEffect(() => {
-    api.get('/settings')
-      .then(({ data }) => {
-        const saved = data['ui.language'];
-        if (saved === 'en' || saved === 'zh') {
-          setLangState(saved);
-        }
-      })
-      .catch(() => {});
+    const syncLang = () => {
+      if (!isAuthenticated()) return;
+      api.get('/settings')
+        .then(({ data }) => {
+          const saved = data['ui.language'];
+          if (saved === 'en' || saved === 'zh') {
+            setLangState(saved);
+          }
+        })
+        .catch(() => {});
+    };
+    syncLang();
+    window.addEventListener('auth:login', syncLang);
+    return () => window.removeEventListener('auth:login', syncLang);
   }, []);
 
   const setLang = useCallback((l: Lang) => {

@@ -1,37 +1,64 @@
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Card, CardBody } from '@heroui/card';
 import { Button } from '@heroui/button';
+import { Input } from '@heroui/input';
 import { Modal, ModalBody, ModalContent, ModalHeader, ModalFooter } from '@heroui/modal';
-import { Terminal as TerminalIcon, Plus, X, RefreshCw, WifiOff } from 'lucide-react';
+import { Terminal as TerminalIcon, Plus, X, RefreshCw, WifiOff, Lock, KeyRound } from 'lucide-react';
+import toast from 'react-hot-toast';
 import '@xterm/xterm/css/xterm.css';
 import { useTerminal } from '../store/terminal-store';
+import { loginStorage, isStorageAuthenticated } from '../store/api';
 
 export default function TerminalPage() {
   const {
     tabs, activeId, setActiveId, pendingClose, setPendingClose,
     newTab, requestClose, confirmClose, reconnect,
     registerContainer, unregisterContainer, ensureStarted, fitActive,
-    focusActive, wsConnected,
+    focusActive, wsConnected, authRequired,
   } = useTerminal();
 
+  const [storageKey, setStorageKey] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+  const [unlockError, setUnlockError] = useState('');
+
+  const needsStorageUnlock = authRequired || !isStorageAuthenticated();
+
   useEffect(() => {
-    ensureStarted();
+    if (!needsStorageUnlock) {
+      ensureStarted();
+    }
     const onResize = () => requestAnimationFrame(() => { try { fitActive(); } catch {} });
     window.addEventListener('resize', onResize);
     return () => { window.removeEventListener('resize', onResize); };
-  }, [ensureStarted, fitActive]);
+  }, [needsStorageUnlock, ensureStarted, fitActive]);
 
   useEffect(() => {
     if (!activeId) return;
     requestAnimationFrame(() => { try { fitActive(); focusActive(); } catch {} });
   }, [activeId, fitActive, focusActive]);
 
+  const handleUnlock = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!storageKey.trim()) return;
+    setUnlocking(true);
+    setUnlockError('');
+    try {
+      await loginStorage(storageKey.trim());
+      setStorageKey('');
+      toast.success('终端权限已解锁');
+      ensureStarted();
+    } catch (err: any) {
+      setUnlockError(err?.response?.data?.error || '存储密钥错误');
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
   const activeTab = tabs.find(t => t.sessionId === activeId) || null;
   const anyConnected = tabs.some(t => t.status === 'attached');
 
   // 稳定的 ref 回调（空依赖）：避免每次渲染销毁重建 xterm 实例。
-  // 通过 data-session-id 取会话 id，并用 ref 保存最新回调避免闭包过期。
   const registerRef = useRef(registerContainer);
   registerRef.current = registerContainer;
   const unregisterRef = useRef(unregisterContainer);
@@ -43,6 +70,50 @@ export default function TerminalPage() {
     registerRef.current(sid, el);
     return () => unregisterRef.current(sid);
   }, []);
+
+  if (needsStorageUnlock) {
+    return (
+      <div className="max-w-7xl mx-auto space-y-4">
+        <motion.div initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} className="flex items-center justify-between">
+          <h1 className="text-xl font-bold text-primary-900 dark:text-white flex items-center gap-2">
+            <TerminalIcon size={22} /> 本机终端
+          </h1>
+        </motion.div>
+        <Card className="max-w-md mx-auto mt-10">
+          <CardBody className="p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-primary/15 text-primary">
+                <Lock size={22} />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold">需要存储密钥验证</h2>
+                <p className="text-xs text-default-500">本机终端具有主机 Shell 权限，请输入本机存储密钥（STORAGE_KEY）解锁</p>
+              </div>
+            </div>
+            <form onSubmit={handleUnlock} className="space-y-3">
+              <Input
+                type="password"
+                label="存储密钥"
+                placeholder="输入 STORAGE_KEY..."
+                value={storageKey}
+                onValueChange={(v) => { setStorageKey(v); setUnlockError(''); }}
+                startContent={<KeyRound size={16} className="text-default-400" />}
+                isInvalid={!!unlockError}
+                errorMessage={unlockError}
+                autoFocus
+              />
+              <Button type="submit" color="primary" fullWidth isLoading={unlocking} isDisabled={!storageKey.trim()}>
+                解锁终端
+              </Button>
+            </form>
+            <p className="text-[11px] text-default-400">
+              提示：存储密钥位于启动控制台日志或 <code>backend/data/.storage_key</code>，在「本地设备 → 存储浏览」中解锁后也会自动同步。
+            </p>
+          </CardBody>
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-7xl mx-auto space-y-3">
@@ -93,7 +164,6 @@ export default function TerminalPage() {
           </div>
 
           <div className="relative" style={{ height: 'calc(100vh - 200px)', minHeight: 360 }}>
-            {/* Disconnected banner */}
             {tabs.length > 0 && !wsConnected && (
               <div className="absolute top-0 left-0 right-0 z-20 bg-red-900/80 text-red-200 text-xs px-4 py-2 flex items-center justify-between">
                 <span className="flex items-center gap-2"><WifiOff size={12} />终端连接已断开</span>
@@ -137,7 +207,7 @@ export default function TerminalPage() {
           <ModalFooter>
             <Button size="sm" variant="light" onPress={() => confirmClose('cancel')}>取消</Button>
             <Button size="sm" color="warning" variant="flat" onPress={() => confirmClose('detach')}>后台保留</Button>
-            <Button size="sm" color="danger" onPress={() => confirmClose('kill')}>彻底关闭</Button>
+            <Button size="sm" color="danger" variant="flat" onPress={() => confirmClose('kill')}>彻底关闭</Button>
           </ModalFooter>
         </ModalContent>
       </Modal>

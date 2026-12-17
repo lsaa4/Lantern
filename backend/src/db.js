@@ -202,12 +202,16 @@ export async function initDb() {
   migrateCol("ALTER TABLE devices ADD COLUMN hw_info TEXT DEFAULT '{}'");
   migrateCol("ALTER TABLE devices ADD COLUMN device_type TEXT DEFAULT 'unknown'");
 
-  // Migration: clear old monitoring_config encrypted passwords (encryption key unified)
+  // Migration: clear old monitoring_config encrypted passwords ONCE (encryption key unified)
   try {
-    const encRows = db.exec("SELECT id FROM monitoring_config WHERE password != '' OR private_key != ''");
-    if (encRows.length > 0 && encRows[0].values.length > 0) {
-      db.run("UPDATE monitoring_config SET password = '', private_key = '' WHERE password != '' OR private_key != ''");
-      console.log('[DB] Cleared old-format encrypted credentials in monitoring_config (key rotation). Please re-enter monitor passwords.');
+    const migRow = queryOne("SELECT value FROM settings WHERE key = 'migration.monitoring_creds_v2'");
+    if (!migRow) {
+      const encRows = db.exec("SELECT id FROM monitoring_config WHERE password != '' OR private_key != ''");
+      if (encRows.length > 0 && encRows[0].values.length > 0) {
+        db.run("UPDATE monitoring_config SET password = '', private_key = '' WHERE password != '' OR private_key != ''");
+        console.log('[DB] Cleared old-format encrypted credentials in monitoring_config (key rotation). Please re-enter monitor passwords.');
+      }
+      db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration.monitoring_creds_v2', '1')");
     }
   } catch {}
 
@@ -267,13 +271,16 @@ export function ensureDb() {
 export function queryAll(sql, params = []) {
   ensureDb();
   const stmt = db.prepare(sql);
-  if (params.length > 0) stmt.bind(params);
-  const rows = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject());
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const rows = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject());
+    }
+    return rows;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return rows;
 }
 
 // Helper: run a query and return first row (with LIMIT 1 for efficiency)
@@ -282,13 +289,16 @@ export function queryOne(sql, params = []) {
   // Append LIMIT 1 if not already present
   const limitedSql = /\bLIMIT\b/i.test(sql) ? sql : `${sql} LIMIT 1`;
   const stmt = db.prepare(limitedSql);
-  if (params.length > 0) stmt.bind(params);
-  let row = null;
-  if (stmt.step()) {
-    row = stmt.getAsObject();
+  try {
+    if (params.length > 0) stmt.bind(params);
+    let row = null;
+    if (stmt.step()) {
+      row = stmt.getAsObject();
+    }
+    return row;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return row;
 }
 
 // Helper: run INSERT/UPDATE/DELETE

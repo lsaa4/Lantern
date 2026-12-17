@@ -84,6 +84,11 @@ export function SmbProvider({ children }: { children: ReactNode }) {
   const [showConnectModal, setShowConnectModal] = useState(false);
 
   const mountsLoadedRef = useRef(false);
+  const mountsRef = useRef<Mount[]>([]);
+  mountsRef.current = mounts;
+  const currentMountIdRef = useRef<string | null>(currentMountId);
+  currentMountIdRef.current = currentMountId;
+  const loadFilesRef = useRef<(dirPath: string, mountId?: string) => Promise<void>>(async () => {});
 
   const setViewMode = useCallback((m: ViewMode) => { setViewModeState(m); localStorage.setItem(LS_VIEW, m); }, []);
   const setSort = useCallback((k: SortKey, d: SortDir) => {
@@ -96,8 +101,29 @@ export function SmbProvider({ children }: { children: ReactNode }) {
     if (m) localStorage.setItem(LS_MOUNT, m); else localStorage.removeItem(LS_MOUNT);
   }, []);
 
+  const removeLocalMount = useCallback((mountId: string) => {
+    const next = mountsRef.current.filter(m => m.mountId !== mountId);
+    setMounts(next);
+    if (currentMountIdRef.current === mountId) {
+      if (next.length > 0) {
+        persistMount(next[0].mountId);
+        loadFilesRef.current('', next[0].mountId);
+      } else {
+        persistMount(null);
+        setFiles([]);
+        persistPath('');
+      }
+    }
+  }, [persistMount, persistPath]);
+
+  const handleDisconnect = useCallback(async (mountId: string) => {
+    try { await api.post('/smb/disconnect', { mountId }); }
+    catch (e: any) { toast.error(e?.response?.data?.error || e?.message || '断开连接失败'); return; }
+    removeLocalMount(mountId);
+  }, [removeLocalMount]);
+
   const loadFiles = useCallback(async (dirPath: string, mountId?: string) => {
-    const mid = mountId || currentMountId;
+    const mid = mountId || currentMountIdRef.current;
     if (!mid) return;
     setLoading(true);
     try {
@@ -105,27 +131,18 @@ export function SmbProvider({ children }: { children: ReactNode }) {
       setFiles(data.files || []);
       persistPath(data.path || dirPath);
     } catch (err: any) {
-      if (err?.response?.status === 401) {
-        handleDisconnect(mid);
-      } else {
+      const status = err?.response?.status;
+      const code = err?.response?.data?.code;
+      if (status === 409 || code === 'SMB_NOT_CONNECTED') {
+        removeLocalMount(mid);
+        toast.error(err?.response?.data?.error || 'SMB 连接已断开，请重新挂载');
+      } else if (status !== 401) {
         // 失败时保持当前 dirPath，不重置为根目录
         toast.error(err?.response?.data?.error || '加载文件列表失败');
       }
     } finally { setLoading(false); }
-  }, [currentMountId, persistPath]);
-
-  const handleDisconnect = useCallback(async (mountId: string) => {
-    try { await api.post('/smb/disconnect', { mountId }); }
-    catch (e: any) { toast.error(e?.response?.data?.error || e?.message || '断开连接失败'); return; }
-    setMounts(prev => {
-      const next = prev.filter(m => m.mountId !== mountId);
-      if (currentMountId === mountId) {
-        if (next.length > 0) { persistMount(next[0].mountId); loadFiles('', next[0].mountId); }
-        else { persistMount(null); setFiles([]); persistPath(''); }
-      }
-      return next;
-    });
-  }, [currentMountId, loadFiles, persistMount, persistPath]);
+  }, [persistPath, removeLocalMount]);
+  loadFilesRef.current = loadFiles;
 
   const ensureMounts = useCallback(() => {
     if (mountsLoadedRef.current) return;

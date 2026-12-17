@@ -81,18 +81,22 @@ func buildNBNSQuery() []byte {
 // split into two half-octets each represented as 'A'+nibble.
 // Returns: [length_byte(0x20)] + [32 encoded bytes] + [0x00]
 func encodeNetBIOSName(name string) []byte {
-	// Pad name to 15 characters with spaces, then add 0x00 suffix
+	// Per RFC 1002: wildcard "*" MUST be padded with 15 0x00 bytes (CK + 30 'A's),
+	// whereas ordinary names are padded to 15 chars with ASCII spaces + 0x00 suffix.
 	padded := make([]byte, 16)
-	for i := range padded {
-		padded[i] = ' '
+	if name == "*" {
+		padded[0] = '*'
+	} else {
+		for i := 0; i < 15; i++ {
+			padded[i] = ' '
+		}
+		src := []byte(name)
+		for i := 0; i < 15 && i < len(src); i++ {
+			padded[i] = src[i]
+		}
+		padded[15] = 0x00
 	}
-	src := []byte(name)
-	for i := 0; i < 15 && i < len(src); i++ {
-		padded[i] = src[i]
-	}
-	padded[15] = 0x00
 
-	// Half-octet encode: each byte → 2 characters
 	encoded := make([]byte, 0, 34)
 	encoded = append(encoded, 0x20) // length byte = 32 (16 chars * 2)
 	for _, b := range padded {
@@ -141,14 +145,8 @@ func parseNBNSResponse(data []byte) string {
 		return ""
 	}
 
-	// RFC 1002 Node Status Response 数据区前 24 字节是 node statistics，
-	// 其后才是 1 字节名称数 + 名称表，必须跳过避免解析错位
-	offset += 24
-	if offset >= len(data) {
-		return ""
-	}
-
-	// Number of names
+	// Per RFC 1002 §4.2.18, RDATA begins immediately with NUM_NAMES (1 byte),
+	// followed by N * 18-byte NODE_NAME entries, and STATISTICS comes AFTER the name table.
 	numNames := int(data[offset])
 	offset++
 
@@ -165,11 +163,10 @@ func parseNBNSResponse(data []byte) string {
 		nameStr := strings.TrimRight(string(name), " \x00")
 		if len(nameStr) > 0 {
 			suffix := data[offset+15]
-			// Suffix 0x00 = workstation name (UNIQUE)
-			// Suffix 0x1B = domain master browser
-			// Suffix 0x1C = domain controllers
-			// We prefer the workstation name (0x00)
-			if suffix == 0x00 {
+			flags := uint16(data[offset+16])<<8 | uint16(data[offset+17])
+			isGroup := (flags & 0x8000) != 0
+			// Suffix 0x00 with UNIQUE flag (group bit == 0) is the workstation hostname
+			if suffix == 0x00 && !isGroup {
 				names = append(names, nameStr)
 			}
 		}

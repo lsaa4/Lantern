@@ -75,12 +75,43 @@ export default function Settings() {
   };
 
   const handleCleanup = async () => {
-    if (!confirm(`确定清除 ${settings['data.keep_log_days'] || 90} 天前的活动日志？`)) return;
+    const parsedDays = parseInt(String(settings['data.keep_log_days'] ?? '90'), 10);
+    const keepDays = Number.isFinite(parsedDays) && parsedDays >= 0 ? parsedDays : 90;
+    if (!confirm(`确定清除 ${keepDays} 天前的活动日志？`)) return;
     try {
-      const { data } = await api.post('/settings/cleanup-logs', { keepDays: parseInt(settings['data.keep_log_days']) || 90 });
+      const { data } = await api.post('/settings/cleanup-logs', { keepDays });
       toast.success(`已清理，剩余 ${data.remaining} 条记录`);
     } catch { toast.error('清理失败'); }
   };
+
+  const pickSettings = (keys: string[]) => {
+    const out: Record<string, any> = {};
+    for (const k of keys) {
+      if (k in settings) out[k] = settings[k];
+    }
+    return out;
+  };
+
+  const SCAN_KEYS = [
+    'scan.subnets', 'scan.method', 'scan.interval', 'scan.engine',
+    'scan.exclude_ips', 'scan.exclude_macs', 'scan.concurrency',
+    'scan.timeout', 'scan.retries', 'scan.ipv6', 'scan.custom_ports',
+  ];
+  const IDENTIFY_KEYS = [
+    'identify.mac_oui', 'identify.snmp', 'identify.ssdp', 'identify.mdns',
+    'identify.netbios', 'identify.http_grab', 'identify.nmap',
+    'identify.confidence', 'identify.snmp_timeout',
+  ];
+  const NOTIFY_KEYS = [
+    'notify.new_device', 'notify.offline_device', 'notify.ip_change',
+    'notify.new_port', 'notify.offline_minutes', 'notify.webhook_url',
+  ];
+  const UI_KEYS = [
+    'ui.theme', 'ui.language', 'ui.refresh_interval', 'ui.default_columns',
+  ];
+  const SERVICE_KEYS = [
+    'services.poll_interval', 'monitor.snmp_community', 'services.alert_offline',
+  ];
 
   if (loading) return <div className="flex justify-center py-20"><Spinner size="lg" color="primary" /></div>;
 
@@ -304,7 +335,7 @@ export default function Settings() {
               </div>
 
               <Button size="sm" color="primary" startContent={<Save size={14} />} isDisabled={saving}
-                onPress={() => save(settings)}>{saving ? t('saving') : t('scan.settings')}</Button>
+                onPress={() => save(pickSettings(SCAN_KEYS))}>{saving ? t('saving') : t('scan.settings')}</Button>
             </div>
           )}
 
@@ -346,7 +377,7 @@ export default function Settings() {
               </div>
 
               <Button size="sm" color="primary" startContent={<Save size={14} />} isDisabled={saving}
-                onPress={() => save(settings)}>{saving ? t('saving') : t('identify.settings')}</Button>
+                onPress={() => save(pickSettings(IDENTIFY_KEYS))}>{saving ? t('saving') : t('identify.settings')}</Button>
             </div>
           )}
 
@@ -383,7 +414,7 @@ export default function Settings() {
               </div>
 
               <Button size="sm" color="primary" startContent={<Save size={14} />} isDisabled={saving}
-                onPress={() => save(settings)}>{saving ? t('saving') : t('notify.settings')}</Button>
+                onPress={() => save(pickSettings(NOTIFY_KEYS))}>{saving ? t('saving') : t('notify.settings')}</Button>
             </div>
           )}
 
@@ -489,7 +520,7 @@ export default function Settings() {
               </div>
 
               <Button size="sm" color="primary" startContent={<Save size={14} />} isDisabled={saving}
-                onPress={() => save(settings)}>{saving ? t('saving') : t('ui.settings')}</Button>
+                onPress={() => save(pickSettings(UI_KEYS))}>{saving ? t('saving') : t('ui.settings')}</Button>
             </div>
           )}
 
@@ -609,7 +640,7 @@ export default function Settings() {
               </div>
 
               <Button size="sm" color="primary" startContent={<Save size={14} />} isDisabled={saving}
-                onPress={() => save(settings)}>{saving ? t('saving') : t('save') || '保存'}</Button>
+                onPress={() => save(pickSettings(SERVICE_KEYS))}>{saving ? t('saving') : t('save') || '保存'}</Button>
             </div>
           )}
 
@@ -619,7 +650,7 @@ export default function Settings() {
         {showThemeEditor && (
           <ThemeEditorDrawer
             open={showThemeEditor}
-            onClose={() => setShowThemeEditor(false)}
+            onClose={() => { setShowThemeEditor(false); refresh(); }}
             lang={lang}
           />
         )}
@@ -628,7 +659,7 @@ export default function Settings() {
         {showPersonalization && (
           <PersonalizationDrawer
             open={showPersonalization}
-            onClose={() => setShowPersonalization(false)}
+            onClose={() => { setShowPersonalization(false); refresh(); }}
             lang={lang}
           />
         )}

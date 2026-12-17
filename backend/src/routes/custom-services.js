@@ -1,75 +1,106 @@
 import { Router } from 'express';
 import { queryAll, queryOne, runSql, saveDbNow, tcpProbe } from '../db.js';
+import {
+  isValidHost, isDangerousHost, isValidProtocol, parseValidPort,
+  normalizeHost, normalizeProxyPath, isPathAllowed,
+} from '../net-guard.js';
 import http from 'http';
 import https from 'https';
 
 const router = Router();
 
-// 校验服务主机地址：拒绝明显的危险地址（云元数据/链路本地/全零），
-// 允许私网与回环——本应用核心场景就是局域网/本机服务管理。
-function isDangerousHost(host) {
-  if (!host || typeof host !== 'string') return true;
-  const h = host.trim().toLowerCase();
-  if (h === '0.0.0.0') return true;
-  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    const a = parseInt(ipv4[1], 10);
-    const b = parseInt(ipv4[2], 10);
-    const c = parseInt(ipv4[3], 10);
-    const d = parseInt(ipv4[4], 10);
-    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-    // 169.254.0.0/16 链路本地 + 云元数据 169.254.169.254
-    if (a === 169 && b === 254) return true;
-  }
-  return false;
-}
-
 function validateServiceInput(body) {
   const errors = [];
   if (body.port !== undefined) {
-    const p = parseInt(body.port, 10);
-    if (isNaN(p) || p < 1 || p > 65535) errors.push('port 必须是 1-65535 的整数');
+    if (!parseValidPort(body.port)) errors.push('port 必须是 1-65535 的整数');
   }
-  if (body.protocol !== undefined && !['http', 'https'].includes(body.protocol)) errors.push('protocol 仅支持 http/https');
-  if (body.api_paths !== undefined && !Array.isArray(body.api_paths)) errors.push('api_paths 必须是数组');
-  if (body.host !== undefined && isDangerousHost(body.host)) errors.push('host 地址不被允许');
+  if (body.protocol !== undefined && !isValidProtocol(String(body.protocol).toLowerCase())) {
+    errors.push('protocol 仅支持 http/https');
+  }
+  if (body.api_paths !== undefined && !Array.isArray(body.api_paths)) {
+    errors.push('api_paths 必须是数组');
+  }
+  if (body.host !== undefined) {
+    if (!isValidHost(body.host) || isDangerousHost(body.host, { allowLoopback: true })) {
+      errors.push('host 地址不被允许');
+    }
+  }
+  if (body.base_path !== undefined && body.base_path !== '') {
+    if (!normalizeProxyPath(String(body.base_path))) errors.push('base_path 必须是以 / 开头的合法路径');
+  }
   return errors;
 }
 
-function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', reqBody = null, extraHeaders = {}) {
+const METHODS_WITH_BODY = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function httpProbe(ip, port, protocol, rawPath, timeout = 3000, method = 'GET', reqBody = null, extraHeaders = {}) {
   return new Promise((resolve) => {
-    const mod = protocol === 'https' ? https : http;
-    const url = `${protocol}://${ip}:${port}${path || '/'}`;
+    const proto = protocol === 'https' ? 'https' : 'http';
+    const safePort = parseValidPort(port);
+    const safePath = normalizeProxyPath(rawPath || '/');
+    if (!isValidHost(ip) || !safePort || !safePath || isDangerousHost(ip, { allowLoopback: true })) {
+      return resolve({ reachable: false });
+    }
+    const mod = proto === 'https' ? https : http;
+    const headers = { ...extraHeaders };
+    let bodyStr = null;
+    if (reqBody != null && METHODS_WITH_BODY.has(method)) {
+      bodyStr = typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody);
+      if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+        headers['Content-Type'] = 'application/json';
+      }
+      headers['Content-Length'] = String(Buffer.byteLength(bodyStr));
+    }
+
     const options = {
+      hostname: normalizeHost(ip),
+      port: safePort,
+      path: safePath,
       method,
       timeout,
       rejectUnauthorized: false,
-      headers: { ...extraHeaders },
+      headers,
     };
-    if (reqBody && method === 'POST') {
-      const bodyStr = typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody);
-      options.headers['Content-Type'] = 'application/json';
-      options.headers['Content-Length'] = String(Buffer.byteLength(bodyStr));
-    }
     let settled = false;
     const done = (result) => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
-    const req = mod.request(url, options, (res) => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; if (body.length > 65536) req.destroy(); });
+    const MAX_LEN = 65536;
+    const req = mod.request(options, (res) => {
+      const chunks = [];
+      let totalLen = 0;
+      let truncated = false;
+      res.on('data', chunk => {
+        if (totalLen < MAX_LEN) {
+          const rem = MAX_LEN - totalLen;
+          chunks.push(chunk.length > rem ? chunk.subarray(0, rem) : chunk);
+          totalLen += chunk.length;
+        }
+        if (totalLen >= MAX_LEN && !truncated) {
+          truncated = true;
+          done({
+            reachable: true,
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+            truncated: true,
+          });
+          req.destroy();
+        }
+      });
       res.on('end', () => {
         done({
           reachable: true,
           statusCode: res.statusCode,
           headers: res.headers,
-          body: body.slice(0, 65536),
+          body: Buffer.concat(chunks).toString('utf8'),
+          truncated,
         });
       });
     });
     req.on('error', () => done({ reachable: false }));
     req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
-    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout);
-    if (reqBody && method === 'POST') {
-      req.write(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody));
+    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout + 500);
+    if (bodyStr !== null) {
+      req.write(bodyStr);
     }
     req.end();
   });
@@ -88,7 +119,7 @@ router.get('/', (req, res) => {
 // ── Create a custom service ───────────────────────────────────
 router.post('/', (req, res) => {
   try {
-    const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body;
+    const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body || {};
     if (!name || !host || !port) {
       return res.status(400).json({ error: 'name, host, port are required' });
     }
@@ -100,11 +131,11 @@ router.post('/', (req, res) => {
       `INSERT INTO custom_services (name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        name,
-        protocol || 'http',
-        host,
-        parseInt(port),
-        base_path || '/',
+        String(name).trim(),
+        (protocol || 'http').toLowerCase(),
+        String(host).trim(),
+        parseValidPort(port),
+        normalizeProxyPath(base_path || '/') || '/',
         icon || 'server',
         color || '#94a3b8',
         category || 'custom',
@@ -124,11 +155,11 @@ router.post('/', (req, res) => {
 // ── Update a custom service ───────────────────────────────────
 router.patch('/:id', (req, res) => {
   try {
-    const id = parseInt(req.params.id);
+    const id = parseInt(req.params.id, 10);
     const existing = queryOne('SELECT * FROM custom_services WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ error: 'Custom service not found' });
 
-    const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body;
+    const { name, protocol, host, port, base_path, icon, color, category, api_paths, api_methods, notes } = req.body || {};
     const inputErrors = validateServiceInput(req.body);
     if (inputErrors.length) {
       return res.status(400).json({ error: inputErrors.join('；') });
@@ -139,11 +170,11 @@ router.patch('/:id', (req, res) => {
         icon = ?, color = ?, category = ?, api_paths = ?, api_methods = ?, notes = ?
        WHERE id = ?`,
       [
-        name ?? existing.name,
-        protocol ?? existing.protocol,
-        host ?? existing.host,
-        parseInt(port ?? existing.port),
-        base_path ?? existing.base_path,
+        name !== undefined ? String(name).trim() : existing.name,
+        protocol !== undefined ? String(protocol).toLowerCase() : existing.protocol,
+        host !== undefined ? String(host).trim() : existing.host,
+        port !== undefined ? parseValidPort(port) : existing.port,
+        base_path !== undefined ? (normalizeProxyPath(base_path) || '/') : existing.base_path,
         icon ?? existing.icon,
         color ?? existing.color,
         category ?? existing.category,
@@ -164,7 +195,7 @@ router.patch('/:id', (req, res) => {
 // ── Delete a custom service ───────────────────────────────────
 router.delete('/:id', (req, res) => {
   try {
-    const id = parseInt(req.params.id);
+    const id = parseInt(req.params.id, 10);
     const existing = queryOne('SELECT * FROM custom_services WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ error: 'Custom service not found' });
     runSql('DELETE FROM custom_services WHERE id = ?', [id]);
@@ -178,7 +209,7 @@ router.delete('/:id', (req, res) => {
 // ── Probe a custom service (TCP + HTTP) ───────────────────────
 router.post('/:id/probe', async (req, res) => {
   try {
-    const svc = queryOne('SELECT * FROM custom_services WHERE id = ?', [parseInt(req.params.id)]);
+    const svc = queryOne('SELECT * FROM custom_services WHERE id = ?', [parseInt(req.params.id, 10)]);
     if (!svc) return res.status(404).json({ error: 'Custom service not found' });
 
     const tcpReachable = await tcpProbe(svc.host, svc.port, 3000);
@@ -188,8 +219,7 @@ router.post('/:id/probe', async (req, res) => {
 
     const response = await httpProbe(svc.host, svc.port, svc.protocol, svc.base_path, 5000, 'GET');
 
-    // Update last_opened
-    runSql('UPDATE custom_services SET last_opened = datetime("now","localtime") WHERE id = ?', [svc.id]);
+    runSql("UPDATE custom_services SET last_opened = datetime('now','localtime') WHERE id = ?", [svc.id]);
 
     res.json({
       reachable: response.reachable,
@@ -206,7 +236,7 @@ router.post('/:id/probe', async (req, res) => {
 // ── Proxy: forward custom HTTP request ────────────────────────
 router.post('/:id/proxy', async (req, res) => {
   try {
-    const svc = queryOne('SELECT * FROM custom_services WHERE id = ?', [parseInt(req.params.id)]);
+    const svc = queryOne('SELECT * FROM custom_services WHERE id = ?', [parseInt(req.params.id, 10)]);
     if (!svc) return res.status(404).json({ error: 'Custom service not found' });
 
     const method = (req.body?.method || 'GET').toUpperCase();
@@ -218,14 +248,23 @@ router.post('/:id/proxy', async (req, res) => {
       return res.status(403).json({ error: `Method not allowed. Allowed: ${allowedMethods.join(', ')}` });
     }
 
-    const proxyPath = req.body?.path || svc.base_path || '/';
-    const pathAllowed = apiPaths.length === 0 || apiPaths.some(prefix => proxyPath.startsWith(prefix));
-    if (!pathAllowed) {
+    const rawProxyPath = req.body?.path || svc.base_path || '/';
+    const proxyPath = normalizeProxyPath(rawProxyPath);
+    if (!proxyPath) {
+      return res.status(400).json({ error: 'Invalid proxy path' });
+    }
+    // Block self-SSRF to Lantern auth endpoints if targeting localhost
+    const targetIsLoop = isDangerousHost(svc.host, { allowLoopback: false });
+    if (targetIsLoop && proxyPath.toLowerCase().startsWith('/api/auth/')) {
+      return res.status(403).json({ error: '不允许代理访问认证接口' });
+    }
+
+    if (!isPathAllowed(proxyPath, apiPaths)) {
       return res.status(403).json({ error: 'Path not in allowed prefix list' });
     }
 
     const MAX_RESPONSE_SIZE = 65536;
-    const proxyBody = method === 'POST' ? (req.body?.body || null) : null;
+    const proxyBody = METHODS_WITH_BODY.has(method) ? (req.body?.body ?? null) : null;
     const extraHeaders = req.body?.headers || {};
     const response = await httpProbe(svc.host, svc.port, svc.protocol, proxyPath, 10000, method, proxyBody, extraHeaders);
 
@@ -233,8 +272,7 @@ router.post('/:id/proxy', async (req, res) => {
       return res.status(502).json({ error: 'Service unreachable' });
     }
 
-    // Update last_opened
-    runSql('UPDATE custom_services SET last_opened = datetime("now","localtime") WHERE id = ?', [svc.id]);
+    runSql("UPDATE custom_services SET last_opened = datetime('now','localtime') WHERE id = ?", [svc.id]);
 
     let data = (response.body || '').slice(0, MAX_RESPONSE_SIZE);
     try { data = JSON.parse(data); } catch {}
@@ -243,7 +281,6 @@ router.post('/:id/proxy', async (req, res) => {
       statusCode: response.statusCode,
       headers: Object.fromEntries(
         Object.entries(response.headers || {}).filter(([k]) =>
-          // 过滤 set-cookie，防止代理窃取目标服务会话
           ['content-type', 'content-length', 'server', 'location'].includes(k.toLowerCase())
         )
       ),

@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useCallback, useRef, useEffect, type ReactNode } from 'react';
+import { getStorageToken, clearStorageToken } from './api';
 
 type SessionStatus = 'idle' | 'connecting' | 'attached' | 'error';
 export type Tab = {
@@ -59,6 +60,7 @@ export interface TerminalContextValue {
   fitActive: () => void;
   focusActive: () => void;
   wsConnected: boolean;
+  authRequired: boolean;
 }
 
 const TerminalContext = createContext<TerminalContextValue | null>(null);
@@ -68,11 +70,16 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
   const [activeId, setActiveIdState] = useState<string | null>(() => localStorage.getItem(LS_ACTIVE));
   const [pendingClose, setPendingClose] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [authRequired, setAuthRequired] = useState(() => !getStorageToken());
 
   const wsRef = useRef<WebSocket | null>(null);
   const instancesRef = useRef<Map<string, { terminal: any; fitAddon: any; el: HTMLDivElement | null; wired: boolean }>>(new Map());
   const containersRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const historyRef = useRef<Map<string, string>>(new Map());
+  const tabsRef = useRef<Tab[]>([]);
+  tabsRef.current = tabs;
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
   const sessionGen = useRef(Symbol());
   const connectingRef = useRef(false);
   const startedRef = useRef(false);
@@ -89,10 +96,7 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
 
   const send = useCallback((obj: any) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      console.warn('[term] send dropped — ws not open (readyState:', ws?.readyState, ')', JSON.stringify(obj).slice(0, 80));
-      return;
-    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(obj));
   }, []);
 
@@ -118,22 +122,10 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
   const wireInstance = useCallback((inst: { terminal: any; wired: boolean }, sessionId: string) => {
     if (inst.wired) return;
     inst.wired = true;
-    console.log('[term] wiring onData for', sessionId.slice(0, 8));
     inst.terminal.onData((data: string) => {
-      console.log('[term] onData:', JSON.stringify(data), 'ws:', wsRef.current?.readyState);
       send({ type: 'input', sessionId, data });
     });
     inst.terminal.onResize(({ cols, rows }: any) => send({ type: 'resize', sessionId, cols, rows }));
-    // Debug: add native keydown listener to check if keys reach terminal element
-    const termEl = inst.terminal.element;
-    if (termEl) {
-      const onKeyDown = (e: Event) => {
-        const ke = e as KeyboardEvent;
-        console.log('[term] native keydown:', ke.key, 'target:', (ke.target as HTMLElement)?.tagName);
-      };
-      termEl.addEventListener('keydown', onKeyDown);
-      console.log('[term] native keydown listener added');
-    }
   }, [send]);
 
   const openTerminal = useCallback((sessionId: string, el: HTMLDivElement, opts?: { cols?: number; rows?: number }) => {
@@ -158,28 +150,50 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const disposeAllInstances = useCallback(() => {
+    for (const [, inst] of instancesRef.current) {
+      try { inst.terminal.dispose(); } catch {}
+    }
+    instancesRef.current.clear();
+    historyRef.current.clear();
+  }, []);
+
   const createTab = useCallback((sessionId: string, name: string) => {
     setTabs(prev => (prev.find(t => t.sessionId === sessionId) ? prev : [...prev, { sessionId, name, status: 'idle', statusMsg: '' }]));
   }, []);
 
-  const removeTab = useCallback((sessionId: string) => {
-    setTabs(prev => prev.filter(t => t.sessionId !== sessionId));
-  }, []);
+  const removeTabAndFixActive = useCallback((sessionId: string, autoCreateIfEmpty: boolean) => {
+    const remaining = tabsRef.current.filter(t => t.sessionId !== sessionId);
+    setTabs(remaining);
+    if (remaining.length === 0) {
+      setActiveId(null);
+      if (autoCreateIfEmpty) send({ type: 'create' });
+    } else if (activeIdRef.current === sessionId) {
+      setActiveId(remaining[0].sessionId);
+    }
+  }, [send, setActiveId]);
 
   const handleOutput = useCallback((sessionId: string, data: string) => {
     appendHistory(sessionId, data);
     const inst = instancesRef.current.get(sessionId);
-    if (inst) { try { inst.terminal.write(data); } catch {} }
+    if (inst && inst.el) { try { inst.terminal.write(data); } catch {} }
   }, [appendHistory]);
 
   const connect = useCallback(async () => {
+    const token = getStorageToken();
+    if (!token) {
+      setAuthRequired(true);
+      setWsConnected(false);
+      connectingRef.current = false;
+      return;
+    }
+    setAuthRequired(false);
     connectingRef.current = true;
     const gen = Symbol();
     sessionGen.current = gen;
     try {
       await loadXterm();
-      if (sessionGen.current !== gen) { return; }
-      const token = localStorage.getItem('lantern_auth_token') || '';
+      if (sessionGen.current !== gen) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/api/terminal?token=${encodeURIComponent(token)}`;
       const ws = new WebSocket(wsUrl);
@@ -193,8 +207,12 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
           case 'sessions': {
             if (msg.list && msg.list.length > 0) {
               for (const s of msg.list) { createTab(s.id, s.name); send({ type: 'attach', sessionId: s.id }); }
-              setActiveIdState(cur => (cur && msg.list.find((s: any) => s.id === cur) ? cur : msg.list[0].id));
-            } else { send({ type: 'create' }); }
+              const cur = activeIdRef.current;
+              const target = cur && msg.list.find((s: any) => s.id === cur) ? cur : msg.list[0].id;
+              setActiveId(target);
+            } else {
+              send({ type: 'create' });
+            }
             break;
           }
           case 'created': {
@@ -207,10 +225,20 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
           }
           case 'attached': {
             const inst = ensureInstance(msg.sessionId, { cols: msg.cols, rows: msg.rows });
-            if (msg.scrollback) { appendHistory(msg.sessionId, msg.scrollback); try { inst.terminal.write(msg.scrollback); } catch {} }
+            const sb = typeof msg.scrollback === 'string' ? msg.scrollback : '';
+            historyRef.current.set(msg.sessionId, sb.slice(-MAX_HISTORY));
             updateTab(msg.sessionId, { status: 'attached', statusMsg: '' });
             const el = containersRef.current.get(msg.sessionId);
-            if (el) openTerminal(msg.sessionId, el, { cols: msg.cols, rows: msg.rows });
+            if (el) {
+              if (inst.el === el) {
+                if (sb) {
+                  try { inst.terminal.reset(); inst.terminal.write(sb); } catch {}
+                }
+              } else {
+                // openTerminal will write historyRef once after terminal.open(el)
+                openTerminal(msg.sessionId, el, { cols: msg.cols, rows: msg.rows });
+              }
+            }
             break;
           }
           case 'output': handleOutput(msg.sessionId, msg.data); break;
@@ -218,26 +246,46 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
           case 'closed':
             disposeInstance(msg.sessionId);
             historyRef.current.delete(msg.sessionId);
-            removeTab(msg.sessionId);
-            setTabs(prev => {
-              if (prev.length === 0) send({ type: 'create' });
-              else setActiveIdState(cur => (cur === msg.sessionId ? prev[0].sessionId : cur));
-              return prev;
-            });
+            removeTabAndFixActive(msg.sessionId, true);
             break;
           case 'error':
-            if (msg.sessionId) updateTab(msg.sessionId, { status: 'error', statusMsg: msg.message });
+            if (msg.code === 'STORAGE_AUTH_REQUIRED') {
+              clearStorageToken();
+              window.dispatchEvent(new Event('storage:logout'));
+              setAuthRequired(true);
+              setWsConnected(false);
+            } else if (msg.sessionId) {
+              updateTab(msg.sessionId, { status: 'error', statusMsg: msg.message });
+            }
             break;
           default: break;
         }
       };
-      ws.onerror = () => { if (sessionGen.current === gen) { setWsConnected(false); setTabs(prev => prev.map(t => ({ ...t, status: 'error', statusMsg: '连接失败' }))); } };
-      ws.onclose = () => {
-        if (sessionGen.current === gen) { setWsConnected(false); setTabs(prev => prev.map(t => ({ ...t, status: 'error', statusMsg: '已断开' }))); }
+      ws.onerror = () => {
+        if (sessionGen.current === gen) {
+          setWsConnected(false);
+          setTabs(prev => prev.map(t => ({ ...t, status: 'error', statusMsg: '连接失败' })));
+        }
+      };
+      ws.onclose = (ev) => {
+        if (sessionGen.current === gen) {
+          setWsConnected(false);
+          if (ev.code === 4001 || ev.code === 4003) {
+            clearStorageToken();
+            window.dispatchEvent(new Event('storage:logout'));
+            setAuthRequired(true);
+            disposeAllInstances();
+            setTabs([]);
+          } else {
+            setTabs(prev => prev.map(t => ({ ...t, status: 'error', statusMsg: '已断开' })));
+          }
+        }
         if (wsRef.current === ws) connectingRef.current = false;
       };
-    } catch { connectingRef.current = false; }
-  }, [send, createTab, ensureInstance, wireInstance, openTerminal, updateTab, handleOutput, disposeInstance, removeTab, setActiveId, appendHistory]);
+    } catch {
+      connectingRef.current = false;
+    }
+  }, [send, createTab, ensureInstance, openTerminal, updateTab, handleOutput, disposeInstance, disposeAllInstances, removeTabAndFixActive, setActiveId]);
 
   const reconnect = useCallback(() => {
     const old = wsRef.current;
@@ -245,14 +293,51 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
     connectingRef.current = false;
     try { old?.close(); } catch {}
     wsRef.current = null;
+    disposeAllInstances();
+    setTabs([]);
     connect();
-  }, [connect]);
+  }, [connect, disposeAllInstances]);
 
   const ensureStarted = useCallback(() => {
-    if (startedRef.current) return;
+    if (!getStorageToken()) {
+      setAuthRequired(true);
+      return;
+    }
+    if (startedRef.current && (wsRef.current?.readyState === WebSocket.OPEN || connectingRef.current)) return;
     startedRef.current = true;
     connect();
   }, [connect]);
+
+  // Sync with storage auth lifecycle + unmount cleanup
+  useEffect(() => {
+    const onStorageLogin = () => {
+      setAuthRequired(false);
+      if (startedRef.current) {
+        reconnect();
+      }
+    };
+    const onStorageLogout = () => {
+      setAuthRequired(true);
+      const old = wsRef.current;
+      sessionGen.current = Symbol();
+      connectingRef.current = false;
+      try { old?.close(); } catch {}
+      wsRef.current = null;
+      setWsConnected(false);
+      disposeAllInstances();
+      setTabs([]);
+    };
+    window.addEventListener('storage:login', onStorageLogin);
+    window.addEventListener('storage:logout', onStorageLogout);
+    return () => {
+      window.removeEventListener('storage:login', onStorageLogin);
+      window.removeEventListener('storage:logout', onStorageLogout);
+      sessionGen.current = Symbol();
+      try { wsRef.current?.close(); } catch {}
+      wsRef.current = null;
+      disposeAllInstances();
+    };
+  }, [reconnect, disposeAllInstances]);
 
   const newTab = useCallback(() => { send({ type: 'create' }); }, [send]);
   const requestClose = useCallback((id: string) => { setPendingClose(id); }, []);
@@ -265,21 +350,16 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
     } else {
       send({ type: 'detach', sessionId: sid });
       disposeInstance(sid);
-      removeTab(sid);
-      setTabs(prev => {
-        const next = prev.filter(t => t.sessionId !== sid);
-        setActiveIdState(cur => (cur === sid ? (next[0]?.sessionId ?? null) : cur));
-        if (next.length === 0) send({ type: 'create' });
-        return next;
-      });
+      historyRef.current.delete(sid);
+      removeTabAndFixActive(sid, true);
     }
-  }, [pendingClose, send, disposeInstance, removeTab, setActiveId]);
+  }, [pendingClose, send, disposeInstance, removeTabAndFixActive]);
 
   const registerContainer = useCallback((sessionId: string, el: HTMLDivElement) => {
     containersRef.current.set(sessionId, el);
-    const tab = tabs.find(t => t.sessionId === sessionId);
+    const tab = tabsRef.current.find(t => t.sessionId === sessionId);
     if (tab && tab.status === 'attached') openTerminal(sessionId, el);
-  }, [tabs, openTerminal]);
+  }, [openTerminal]);
 
   const unregisterContainer = useCallback((sessionId: string) => {
     containersRef.current.delete(sessionId);
@@ -287,22 +367,22 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
   }, [disposeInstance]);
 
   const fitActive = useCallback(() => {
-    if (!activeId) return;
-    const inst = instancesRef.current.get(activeId);
+    if (!activeIdRef.current) return;
+    const inst = instancesRef.current.get(activeIdRef.current);
     if (inst) { try { inst.fitAddon.fit(); } catch {} }
-  }, [activeId]);
+  }, []);
 
   const focusActive = useCallback(() => {
-    if (!activeId) return;
-    const inst = instancesRef.current.get(activeId);
+    if (!activeIdRef.current) return;
+    const inst = instancesRef.current.get(activeIdRef.current);
     if (inst) { try { inst.terminal.focus(); } catch {} }
-  }, [activeId]);
+  }, []);
 
   const value: TerminalContextValue = {
     tabs, activeId, setActiveId, pendingClose, setPendingClose,
     newTab, requestClose, confirmClose, reconnect,
     registerContainer, unregisterContainer, ensureStarted, fitActive,
-    focusActive, wsConnected,
+    focusActive, wsConnected, authRequired,
   };
 
   return <TerminalContext.Provider value={value}>{children}</TerminalContext.Provider>;

@@ -1,17 +1,38 @@
-import { spawn, execFile } from 'child_process';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { spawn, execFile, spawnSync } from 'child_process';
+import { join, isAbsolute } from 'path';
 import { existsSync } from 'fs';
 import crypto from 'crypto';
 import fs from 'fs';
+import { PROJECT_ROOT, resolveFfmpegBin } from './net-guard.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = join(__dirname, '..', '..');
-const FFMPEG_PATH = join(PROJECT_ROOT, 'runtime', 'ffmpeg', 'ffmpeg.exe');
-const FFPROBE_PATH = join(PROJECT_ROOT, 'runtime', 'ffmpeg', 'ffprobe.exe');
+const FFMPEG_PATH = resolveFfmpegBin('ffmpeg');
+const FFPROBE_PATH = resolveFfmpegBin('ffprobe');
 
-const CACHE_DIR = join(PROJECT_ROOT, 'backend', 'media_cache');
+export const CACHE_DIR = join(PROJECT_ROOT, 'backend', 'media_cache');
 const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+const inFlight = new Map();
+const binAvailabilityCache = new Map();
+
+export function isBinAvailable(binPath) {
+  if (binAvailabilityCache.has(binPath)) return binAvailabilityCache.get(binPath);
+  let ok = false;
+  if (isAbsolute(binPath)) {
+    ok = existsSync(binPath);
+  } else {
+    try {
+      const r = spawnSync(binPath, ['-version'], { stdio: 'ignore', timeout: 3000, windowsHide: true });
+      ok = r.status === 0;
+    } catch {
+      ok = false;
+    }
+  }
+  binAvailabilityCache.set(binPath, ok);
+  return ok;
+}
+
+export function isFfmpegAvailable() {
+  return isBinAvailable(FFMPEG_PATH);
+}
 
 function ensureCacheDir() {
   if (!existsSync(CACHE_DIR)) {
@@ -22,7 +43,7 @@ function ensureCacheDir() {
 function cacheKey(inputPath, options = {}) {
   const hash = crypto.createHash('md5');
   hash.update(inputPath);
-  if (options.time) hash.update(`time=${options.time}`);
+  if (options.time !== undefined) hash.update(`time=${options.time}`);
   if (options.format) hash.update(`format=${options.format}`);
   if (options.quality) hash.update(`quality=${options.quality}`);
   if (options.width) hash.update(`w=${options.width}`);
@@ -31,11 +52,23 @@ function cacheKey(inputPath, options = {}) {
   return hash.digest('hex');
 }
 
+function atomicRename(tmpFile, destFile) {
+  try {
+    fs.renameSync(tmpFile, destFile);
+  } catch {
+    try {
+      fs.copyFileSync(tmpFile, destFile);
+      fs.unlinkSync(tmpFile);
+    } catch {}
+  }
+}
+
 function cleanExpiredCache() {
   try {
     if (!existsSync(CACHE_DIR)) return;
     const now = Date.now();
     for (const file of fs.readdirSync(CACHE_DIR)) {
+      if (file.endsWith('.tmp')) continue;
       const filePath = join(CACHE_DIR, file);
       try {
         const stat = fs.statSync(filePath);
@@ -47,14 +80,41 @@ function cleanExpiredCache() {
   } catch {}
 }
 
+function dedupeInFlight(key, fn) {
+  if (inFlight.has(key)) return inFlight.get(key);
+  const p = Promise.resolve().then(fn).finally(() => {
+    inFlight.delete(key);
+  });
+  inFlight.set(key, p);
+  return p;
+}
+
+function parseRate(raw) {
+  if (!raw || typeof raw !== 'string') return 0;
+  const parts = raw.split('/');
+  if (parts.length === 2) {
+    const num = parseFloat(parts[0]);
+    const den = parseFloat(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      const val = num / den;
+      if (Number.isFinite(val) && val > 0) return Math.round(val * 100) / 100;
+    }
+    return 0;
+  }
+  const v = parseFloat(raw);
+  return Number.isFinite(v) && v > 0 ? Math.round(v * 100) / 100 : 0;
+}
+
+function evalFps(stream) {
+  return parseRate(stream.r_frame_rate) || parseRate(stream.avg_frame_rate) || 0;
+}
+
 /**
  * Get media file metadata using ffprobe.
- * @param {string} filePath - absolute path to media file
- * @returns {Promise<object>} metadata
  */
 export function getMediaInfo(filePath) {
   return new Promise((resolve, reject) => {
-    if (!existsSync(FFPROBE_PATH)) {
+    if (!isBinAvailable(FFPROBE_PATH)) {
       return reject(new Error('ffprobe not found'));
     }
 
@@ -66,7 +126,7 @@ export function getMediaInfo(filePath) {
       filePath,
     ];
 
-    execFile(FFPROBE_PATH, args, { timeout: 15000 }, (err, stdout, stderr) => {
+    execFile(FFPROBE_PATH, args, { timeout: 15000, windowsHide: true }, (err, stdout) => {
       if (err) {
         return reject(new Error(`ffprobe error: ${err.message}`));
       }
@@ -82,9 +142,10 @@ export function getMediaInfo(filePath) {
         const subtitles = streams.filter(s => s.codec_type === 'subtitle');
 
         const format = data.format || {};
-        const size = parseInt(format.size) || 0;
+        const size = parseInt(format.size, 10) || 0;
         const duration = parseFloat(format.duration) || 0;
-        const bitrate = parseInt(format.bit_rate) || 0;
+        const bitrate = parseInt(format.bit_rate, 10) || 0;
+        const fps = video ? evalFps(video) : 0;
 
         resolve({
           filename: format.filename || filePath,
@@ -93,16 +154,22 @@ export function getMediaInfo(filePath) {
           bitrate,
           format_name: format.format_name || '',
           format_long: format.format_long_name || '',
+          // Flat convenience fields for UI components (e.g. NativeVideoPlayer)
+          videoCodec: video?.codec_name || '',
+          audioCodec: audio?.codec_name || '',
+          width: video?.width || 0,
+          height: video?.height || 0,
+          fps,
           streams: {
             video: video ? {
               codec: video.codec_name,
               codec_long: video.codec_long_name,
               width: video.width,
               height: video.height,
-              fps: evalFps(video),
+              fps,
               aspect: video.display_aspect_ratio,
               pixel_format: video.pix_fmt,
-              bitrate: parseInt(video.bit_rate) || 0,
+              bitrate: parseInt(video.bit_rate, 10) || 0,
               codec_tag: video.codec_tag_string,
               profile: video.profile,
               level: video.level,
@@ -113,8 +180,8 @@ export function getMediaInfo(filePath) {
               codec_long: audio.codec_long_name,
               channels: audio.channels,
               channel_layout: audio.channel_layout,
-              sample_rate: parseInt(audio.sample_rate) || 0,
-              bitrate: parseInt(audio.bit_rate) || 0,
+              sample_rate: parseInt(audio.sample_rate, 10) || 0,
+              bitrate: parseInt(audio.bit_rate, 10) || 0,
               language: audio.tags?.language || '',
             } : null,
             subtitle_count: subtitles.length,
@@ -129,74 +196,80 @@ export function getMediaInfo(filePath) {
   });
 }
 
-function evalFps(stream) {
-  // Evaluate FPS from r_frame_rate or avg_frame_rate string like "30000/1001"
-  const raw = stream.r_frame_rate || stream.avg_frame_rate;
-  if (!raw) return 0;
-  const parts = raw.split('/');
-  if (parts.length === 2 && parts[1] !== '0') {
-    return Math.round((parseFloat(parts[0]) / parseFloat(parts[1])) * 100) / 100;
-  }
-  return parseFloat(raw) || 0;
-}
-
-/**
- * Generate a thumbnail from a video file.
- * @param {string} inputPath - absolute path to video
- * @param {object} options - { time: seconds, width: px }
- * @returns {Promise<{ path: string, mime: string }>}
- */
-export function generateThumbnail(inputPath, options = {}) {
+function runFfmpegThumb(inputPath, time, width, tmpFile) {
   return new Promise((resolve, reject) => {
-    if (!existsSync(FFMPEG_PATH)) {
-      return reject(new Error('ffmpeg not found'));
-    }
-
-    ensureCacheDir();
-    cleanExpiredCache();
-
-    const time = options.time || 10;
-    const key = cacheKey(inputPath, { time, width: options.width });
-    const ext = 'jpg';
-    const outFile = join(CACHE_DIR, `${key}.${ext}`);
-
-    if (existsSync(outFile)) {
-      const stat = fs.statSync(outFile);
-      if (Date.now() - stat.mtimeMs < CACHE_TTL) {
-        return resolve({ path: outFile, mime: 'image/jpeg' });
-      }
-    }
-
     const args = [
       '-ss', String(time),
       '-i', inputPath,
       '-vframes', '1',
       '-q:v', '2',
-      '-vf', options.width ? `scale=${options.width}:-1` : 'scale=320:-1',
+      '-vf', width ? `scale=${width}:-1` : 'scale=320:-1',
+      '-f', 'image2',
       '-y',
-      outFile,
+      tmpFile,
     ];
-
-    execFile(FFMPEG_PATH, args, { timeout: 30000 }, (err, stdout, stderr) => {
-      if (err) {
-        return reject(new Error(`ffmpeg thumbnail error: ${err.message}`));
-      }
-      if (!existsSync(outFile)) {
-        return reject(new Error('Thumbnail file was not created'));
-      }
-      resolve({ path: outFile, mime: 'image/jpeg' });
+    execFile(FFMPEG_PATH, args, { timeout: 30000, windowsHide: true }, (err) => {
+      if (err) return reject(err);
+      if (!existsSync(tmpFile)) return reject(new Error('Thumbnail file was not created'));
+      resolve();
     });
   });
 }
 
 /**
- * RTSP camera stream to HLS.
- * @param {string} rtspUrl - RTSP camera URL
- * @param {object} options - { resolution: '720p' }
- * @returns {{ stream: Readable, contentType: string }}
+ * Generate a thumbnail from a video file.
+ */
+export function generateThumbnail(inputPath, options = {}) {
+  if (!isBinAvailable(FFMPEG_PATH)) {
+    return Promise.reject(new Error('ffmpeg not found'));
+  }
+
+  ensureCacheDir();
+  cleanExpiredCache();
+
+  const time = options.time !== undefined && Number.isFinite(Number(options.time))
+    ? Math.max(0, Number(options.time))
+    : 10;
+  const width = options.width || 320;
+  const key = cacheKey(inputPath, { time, width });
+  const outFile = join(CACHE_DIR, `${key}.jpg`);
+
+  if (existsSync(outFile)) {
+    try {
+      const stat = fs.statSync(outFile);
+      if (Date.now() - stat.mtimeMs < CACHE_TTL && stat.size > 0) {
+        return Promise.resolve({ path: outFile, mime: 'image/jpeg' });
+      }
+    } catch {}
+  }
+
+  return dedupeInFlight(`thumb:${key}`, async () => {
+    const tmpFile = join(CACHE_DIR, `${key}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.jpg`);
+    try {
+      try {
+        await runFfmpegThumb(inputPath, time, width, tmpFile);
+      } catch (firstErr) {
+        // Fallback to 0s if video is shorter than requested seek time
+        if (time > 0) {
+          await runFfmpegThumb(inputPath, 0, width, tmpFile);
+        } else {
+          throw firstErr;
+        }
+      }
+      atomicRename(tmpFile, outFile);
+      return { path: outFile, mime: 'image/jpeg' };
+    } catch (err) {
+      try { if (existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+      throw new Error(`ffmpeg thumbnail error: ${err.message}`);
+    }
+  });
+}
+
+/**
+ * RTSP camera live stream transcoded to fragmented MP4 (natively playable in HTML5 <video>).
  */
 export function streamRTSP(rtspUrl, options = {}) {
-  if (!existsSync(FFMPEG_PATH)) {
+  if (!isBinAvailable(FFMPEG_PATH)) {
     throw new Error('ffmpeg not found');
   }
 
@@ -205,53 +278,63 @@ export function streamRTSP(rtspUrl, options = {}) {
     : 'scale=-2:720';
 
   const args = [
+    '-loglevel', 'error',
     '-rtsp_transport', 'tcp',
     '-i', rtspUrl,
     '-vf', vf,
     '-c:v', 'libx264',
     '-preset', 'ultrafast',
     '-tune', 'zerolatency',
+    '-pix_fmt', 'yuv420p',
     '-crf', '28',
-    '-f', 'mpegts',
     '-an',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-f', 'mp4',
     'pipe:1',
   ];
 
+  // Ignore stderr so FFmpeg never blocks when pipe buffer fills
   const proc = spawn(FFMPEG_PATH, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
   });
 
-  return { stream: proc.stdout, contentType: 'video/mp2t', process: proc };
+  return { stream: proc.stdout, contentType: 'video/mp4', process: proc };
 }
 
 /**
  * Capture a single snapshot from an RTSP stream.
  */
 export function captureRTSPSnapshot(rtspUrl) {
-  return new Promise((resolve, reject) => {
-    if (!existsSync(FFMPEG_PATH)) {
-      return reject(new Error('ffmpeg not found'));
-    }
+  if (!isBinAvailable(FFMPEG_PATH)) {
+    return Promise.reject(new Error('ffmpeg not found'));
+  }
 
-    ensureCacheDir();
-    const key = crypto.createHash('md5').update(rtspUrl).digest('hex');
-    const outFile = join(CACHE_DIR, `rtsp_${key}.jpg`);
+  ensureCacheDir();
+  const key = crypto.createHash('md5').update(rtspUrl).digest('hex');
+  const outFile = join(CACHE_DIR, `rtsp_${key}.jpg`);
 
+  return dedupeInFlight(`rtsp:${key}`, () => new Promise((resolve, reject) => {
+    const tmpFile = join(CACHE_DIR, `rtsp_${key}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.jpg`);
     const args = [
       '-rtsp_transport', 'tcp',
       '-i', rtspUrl,
       '-vframes', '1',
       '-q:v', '2',
+      '-f', 'image2',
       '-y',
-      outFile,
+      tmpFile,
     ];
 
-    execFile(FFMPEG_PATH, args, { timeout: 15000 }, (err) => {
-      if (err) return reject(new Error(`RTSP snapshot error: ${err.message}`));
-      if (!existsSync(outFile)) return reject(new Error('Snapshot not created'));
+    execFile(FFMPEG_PATH, args, { timeout: 15000, windowsHide: true }, (err) => {
+      if (err || !existsSync(tmpFile)) {
+        try { if (existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+        return reject(new Error(err ? `RTSP snapshot error: ${err.message}` : 'Snapshot not created'));
+      }
+      atomicRename(tmpFile, outFile);
       resolve({ path: outFile, mime: 'image/jpeg' });
     });
-  });
+  }));
 }
 
 /**
@@ -259,7 +342,7 @@ export function captureRTSPSnapshot(rtspUrl) {
  */
 export function getDuration(inputPath) {
   return new Promise((resolve, reject) => {
-    if (!existsSync(FFPROBE_PATH)) {
+    if (!isBinAvailable(FFPROBE_PATH)) {
       return reject(new Error('ffprobe not found'));
     }
 
@@ -268,7 +351,7 @@ export function getDuration(inputPath) {
       '-show_entries', 'format=duration',
       '-of', 'csv=p=0',
       inputPath,
-    ], { timeout: 10000 }, (err, stdout) => {
+    ], { timeout: 10000, windowsHide: true }, (err, stdout) => {
       if (err) return reject(err);
       const dur = parseFloat(stdout.trim());
       resolve(isNaN(dur) ? 0 : dur);
@@ -278,71 +361,74 @@ export function getDuration(inputPath) {
 
 /**
  * Generate a sprite sheet of video thumbnails at regular intervals.
- * @param {string} inputPath - absolute path to video file
- * @param {object} options - { interval: seconds, thumbWidth: px, cols: number }
- * @returns {Promise<{ path: string, mime: string, interval: number, cols: number, rows: number, thumbWidth: number, thumbHeight: number, totalThumbs: number }>}
  */
-export function generateSprite(inputPath, options = {}) {
-  return new Promise(async (resolve, reject) => {
-    if (!existsSync(FFMPEG_PATH)) {
-      return reject(new Error('ffmpeg not found'));
-    }
+export async function generateSprite(inputPath, options = {}) {
+  if (!isBinAvailable(FFMPEG_PATH)) {
+    throw new Error('ffmpeg not found');
+  }
 
-    ensureCacheDir();
+  ensureCacheDir();
+  cleanExpiredCache();
 
-    const interval = options.interval || 10;
-    const thumbWidth = options.thumbWidth || 160;
-    const cols = options.cols || 10;
+  const requestedInterval = Math.max(1, Number(options.interval) || 10);
+  const thumbWidth = Math.min(320, Math.max(40, parseInt(options.thumbWidth, 10) || 160));
+  const cols = Math.min(20, Math.max(1, parseInt(options.cols, 10) || 10));
 
-    const key = cacheKey(inputPath, { sprite: true, interval, thumbWidth, cols });
-    const ext = 'webp';
-    const outFile = join(CACHE_DIR, `${key}.${ext}`);
+  let duration;
+  try {
+    duration = await getDuration(inputPath);
+  } catch {
+    throw new Error('无法获取视频时长');
+  }
+  if (!duration || duration <= 0) {
+    throw new Error('无效的视频时长');
+  }
 
-    if (existsSync(outFile)) {
-      const stat = fs.statSync(outFile);
-      if (Date.now() - stat.mtimeMs < CACHE_TTL) {
-        try {
-          const meta = JSON.parse(fs.readFileSync(outFile + '.json', 'utf8'));
-          return resolve({ path: outFile, mime: 'image/webp', ...meta });
-        } catch {}
-      }
-    }
+  // Clamp total thumbnails so WebP canvas never exceeds 16383px or consumes huge RAM
+  const MAX_THUMBS = 200;
+  let interval = requestedInterval;
+  if (Math.ceil(duration / interval) > MAX_THUMBS) {
+    interval = Math.ceil(duration / MAX_THUMBS);
+  }
 
-    let duration;
+  const key = cacheKey(inputPath, { sprite: true, interval, thumbWidth, cols });
+  const outFile = join(CACHE_DIR, `${key}.webp`);
+
+  if (existsSync(outFile)) {
     try {
-      duration = await getDuration(inputPath);
-    } catch {
-      return reject(new Error('无法获取视频时长'));
-    }
-    if (!duration || duration <= 0) {
-      return reject(new Error('无效的视频时长'));
-    }
+      const stat = fs.statSync(outFile);
+      if (Date.now() - stat.mtimeMs < CACHE_TTL && stat.size > 0) {
+        const meta = JSON.parse(fs.readFileSync(outFile + '.json', 'utf8'));
+        return { path: outFile, mime: 'image/webp', ...meta };
+      }
+    } catch {}
+  }
 
-    const totalThumbs = Math.max(1, Math.ceil(duration / interval));
-    const rows = Math.ceil(totalThumbs / cols);
+  const totalThumbs = Math.max(1, Math.ceil(duration / interval));
+  const rows = Math.ceil(totalThumbs / cols);
 
+  return dedupeInFlight(`sprite:${key}`, () => new Promise((resolve, reject) => {
+    const tmpFile = join(CACHE_DIR, `${key}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.webp`);
     const args = [
       '-ss', '0',
       '-i', inputPath,
       '-vf', `fps=1/${interval},scale=${thumbWidth}:-1,tile=${cols}x${rows}`,
       '-vframes', '1',
       '-q:v', '5',
+      '-f', 'webp',
       '-y',
-      outFile,
+      tmpFile,
     ];
 
-    execFile(FFMPEG_PATH, args, { timeout: 60000 }, (err) => {
-      if (err) {
-        return reject(new Error(`ffmpeg sprite error: ${err.message}`));
+    execFile(FFMPEG_PATH, args, { timeout: 60000, windowsHide: true }, (err) => {
+      if (err || !existsSync(tmpFile)) {
+        try { if (existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+        return reject(new Error(err ? `ffmpeg sprite error: ${err.message}` : 'Sprite file was not created'));
       }
-      if (!existsSync(outFile)) {
-        return reject(new Error('Sprite file was not created'));
-      }
+      atomicRename(tmpFile, outFile);
       const meta = { interval, cols, rows, thumbWidth, totalThumbs };
       try { fs.writeFileSync(outFile + '.json', JSON.stringify(meta)); } catch {}
       resolve({ path: outFile, mime: 'image/webp', ...meta });
     });
-  });
+  }));
 }
-
-

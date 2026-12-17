@@ -5,7 +5,17 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.join(__dirname, '..', 'data');
+if (!fs.existsSync(dataDir)) {
+  try { fs.mkdirSync(dataDir, { recursive: true }); } catch {}
+}
 const KEYGEN_PATH = path.join(dataDir, '.keygen');
+
+export function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
 
 let keyGen = { login: 0, storage: 0 };
 
@@ -64,34 +74,40 @@ const loginAttempts = new Map();
 const MAX_LOGIN_ATTEMPTS = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 
-export function checkLoginRateLimit(ip) {
+function rateKey(ip, scope = 'login') {
+  return `${scope}:${ip}`;
+}
+
+/** 只读检查当前 IP + scope 是否触发限流（不在检查阶段自增计数） */
+export function checkLoginRateLimit(ip, scope = 'login') {
   const now = Date.now();
-  const entry = loginAttempts.get(ip);
+  const key = rateKey(ip, scope);
+  const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetTime) {
-    loginAttempts.set(ip, { count: 1, resetTime: now + LOGIN_WINDOW_MS });
+    if (entry) loginAttempts.delete(key);
     return { allowed: true };
   }
   if (entry.count >= MAX_LOGIN_ATTEMPTS) {
     return { allowed: false, retryAfter: Math.ceil((entry.resetTime - now) / 1000) };
   }
-  entry.count++;
   return { allowed: true };
 }
 
 /** 记录一次失败的登录尝试（仅失败计数，成功登录应调用 resetLoginRateLimit） */
-export function recordLoginFailure(ip) {
+export function recordLoginFailure(ip, scope = 'login') {
   const now = Date.now();
-  const entry = loginAttempts.get(ip);
+  const key = rateKey(ip, scope);
+  const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetTime) {
-    loginAttempts.set(ip, { count: 1, resetTime: now + LOGIN_WINDOW_MS });
+    loginAttempts.set(key, { count: 1, resetTime: now + LOGIN_WINDOW_MS });
   } else {
     entry.count++;
   }
 }
 
-/** 登录成功后清零该 IP 的失败计数 */
-export function resetLoginRateLimit(ip) {
-  loginAttempts.delete(ip);
+/** 登录成功后清零该 IP + scope 的失败计数 */
+export function resetLoginRateLimit(ip, scope = 'login') {
+  loginAttempts.delete(rateKey(ip, scope));
 }
 
 // 定期清理过期的限速条目与 token，防止 Map 无限增长
@@ -210,7 +226,7 @@ export function verifyToken(token) {
     }
 
     const sig = crypto.createHmac('sha256', SECRET).update(`${parts[0]}.${parts[1]}`).digest('base64url');
-    if (sig !== parts[2]) return null;
+    if (!safeEqual(sig, parts[2])) return null;
 
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
     if (payload.gen !== currentGen(payload.scope)) return null;
@@ -240,6 +256,17 @@ export function authMiddleware(req, res, next) {
   if (req.path === '/api/health' || req.path.startsWith('/api/auth/')) {
     return next();
   }
+  const token = extractToken(req);
+  if (!token) return res.status(401).json({ error: '未授权：请先登录' });
+  const payload = verifyToken(token);
+  if (!payload) return res.status(401).json({ error: '令牌无效或已过期' });
+  if (payload.scope !== 'login') return res.status(403).json({ error: '此操作需要主登录密钥' });
+  req.auth = payload;
+  next();
+}
+
+/** Accept either login or storage scope (used for dual-mode routes such as media for SMB vs local files) */
+export function anyAuthMiddleware(req, res, next) {
   const token = extractToken(req);
   if (!token) return res.status(401).json({ error: '未授权：请先登录' });
   const payload = verifyToken(token);

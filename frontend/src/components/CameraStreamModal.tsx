@@ -22,12 +22,15 @@ export default function CameraStreamModal({ isOpen, onClose, deviceIp, deviceNam
   const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
-    if (!isOpen) {
+    if (isOpen) {
+      setRtspUrl(`rtsp://${deviceIp}:554/stream`);
+      setError('');
+    } else {
       setStreamUrl('');
       setError('');
       setPlaying(false);
     }
-  }, [isOpen]);
+  }, [isOpen, deviceIp]);
 
   const handleStart = () => {
     if (!rtspUrl.trim()) { setError('请输入 RTSP 地址'); return; }

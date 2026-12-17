@@ -4,7 +4,7 @@ import { Device, ScanResult, DashboardStats } from '../types/device';
 const AUTH_TOKEN_KEY = 'lantern_auth_token';
 const STORAGE_TOKEN_KEY = 'lantern_storage_token';
 
-function getToken(): string | null {
+export function getToken(): string | null {
   return localStorage.getItem(AUTH_TOKEN_KEY);
 }
 
@@ -20,8 +20,21 @@ export function isAuthenticated(): boolean {
   return !!getToken();
 }
 
-function getStorageToken(): string | null {
+export function getStorageToken(): string | null {
   return localStorage.getItem(STORAGE_TOKEN_KEY);
+}
+
+export function decodeJwtPayload(token: string | null): Record<string, any> | null {
+  if (!token) return null;
+  try {
+    const part = token.split('.')[1];
+    if (!part) return null;
+    const base64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    return JSON.parse(atob(padded));
+  } catch {
+    return null;
+  }
 }
 
 export function setStorageToken(token: string): void {
@@ -81,6 +94,7 @@ storageApi.interceptors.response.use(
 export async function login(key: string): Promise<string> {
   const { data } = await api.post('/auth/login', { key });
   setToken(data.token);
+  window.dispatchEvent(new Event('auth:login'));
   return data.token;
 }
 
@@ -92,6 +106,7 @@ export async function fetchAuthKey(): Promise<string> {
 export async function loginStorage(key: string): Promise<string> {
   const { data } = await storageApi.post('/auth/login-storage', { key });
   setStorageToken(data.token);
+  window.dispatchEvent(new Event('storage:login'));
   return data.token;
 }
 
@@ -144,7 +159,7 @@ export async function fetchStats(): Promise<DashboardStats> {
 }
 
 export async function scanLAN(): Promise<ScanResult> {
-  const { data } = await api.post('/devices/scan');
+  const { data } = await api.post('/devices/scan', undefined, { timeout: 120000 });
   return data;
 }
 
@@ -261,12 +276,12 @@ export async function fetchServices(): Promise<DiscoveredService[]> {
 }
 
 export async function discoverAllServices(): Promise<{ services: DiscoveredService[]; total: number }> {
-  const { data } = await api.post('/services/discover-all');
+  const { data } = await api.post('/services/discover-all', undefined, { timeout: 120000 });
   return data;
 }
 
 export async function discoverDeviceServices(deviceId: number): Promise<{ services: any[] }> {
-  const { data } = await api.post(`/services/discover/${deviceId}`);
+  const { data } = await api.post(`/services/discover/${deviceId}`, undefined, { timeout: 60000 });
   return data;
 }
 
@@ -308,12 +323,16 @@ export async function fetchCustomServices(): Promise<CustomService[]> {
   return data.services;
 }
 
-export async function createCustomService(body: Partial<CustomService>): Promise<CustomService> {
+export type CustomServicePayload = Partial<Omit<CustomService, 'api_paths'>> & {
+  api_paths?: string | string[];
+};
+
+export async function createCustomService(body: CustomServicePayload): Promise<CustomService> {
   const { data } = await api.post('/custom-services', body);
   return data.service;
 }
 
-export async function updateCustomService(id: number, body: Partial<CustomService>): Promise<CustomService> {
+export async function updateCustomService(id: number, body: CustomServicePayload): Promise<CustomService> {
   const { data } = await api.patch(`/custom-services/${id}`, body);
   return data.service;
 }
@@ -336,9 +355,9 @@ export async function probeCustomService(id: number): Promise<{
 // ── Media / ffmpeg ──────────────────────────────────────────────
 
 export function getThumbnailUrl(filePath: string, options?: { time?: number; width?: number; mountId?: string }): string {
-  const token = getToken();
+  const token = options?.mountId ? getToken() : getStorageToken();
   const params = new URLSearchParams({ path: filePath });
-  if (options?.time) params.set('time', String(options.time));
+  if (options?.time !== undefined) params.set('time', String(options.time));
   if (options?.width) params.set('width', String(options.width));
   if (options?.mountId) params.set('mountId', options.mountId);
   if (token) params.set('token', token);
@@ -355,7 +374,7 @@ export interface MediaInfo {
   bitrate?: number;
   size?: number;
   format?: string;
-  streams?: any[];
+  streams?: any;
   file_size?: number;
   file_mtime?: string;
 }
@@ -363,14 +382,16 @@ export interface MediaInfo {
 export async function getMediaInfo(filePath: string, mountId?: string): Promise<MediaInfo> {
   const params: Record<string, string> = { path: filePath };
   if (mountId) params.mountId = mountId;
-  const { data } = await api.get('/media/info', { params });
+  const client = mountId ? api : storageApi;
+  const { data } = await client.get('/media/info', { params, timeout: 30000 });
   return data;
 }
 
 export async function getVideoDuration(filePath: string, mountId?: string): Promise<number> {
   const params: Record<string, string> = { path: filePath };
   if (mountId) params.mountId = mountId;
-  const { data } = await api.get('/media/duration', { params });
+  const client = mountId ? api : storageApi;
+  const { data } = await client.get('/media/duration', { params, timeout: 30000 });
   return data.duration || 0;
 }
 
@@ -396,7 +417,8 @@ export async function fetchSprite(filePath: string, mountId?: string, interval?:
     if (mountId) params.mountId = mountId;
     if (interval) params.interval = String(interval);
     if (thumbWidth) params.thumbWidth = String(thumbWidth);
-    const { data } = await api.get('/media/sprite', { params });
+    const client = mountId ? api : storageApi;
+    const { data } = await client.get('/media/sprite', { params, timeout: 120000 });
     return data;
   } catch {
     return null;

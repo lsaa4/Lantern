@@ -1,12 +1,15 @@
-import { execSync, exec, spawnSync } from 'child_process';
+import { execSync, execFile, spawnSync } from 'child_process';
 import crypto from 'crypto';
+import net from 'net';
+import { promises as dnsPromises } from 'dns';
 import { networkInterfaces, hostname as osHostname } from 'os';
 import { createSocket } from 'dgram';
 import http from 'http';
+import https from 'https';
 import { Session as SNMPSession } from 'net-snmp';
 import { queryAll, queryOne, runSql, tcpProbe } from './db.js';
 import { getSetting } from './settings.js';
-import { notify } from './notifier.js';
+import { notify, clearOfflineTracker } from './notifier.js';
 import { runScan } from './scanner-client.js';
 import { runPythonScan } from './scanner-python.js';
 
@@ -93,64 +96,100 @@ function prewarmARP(targets) {
     if (!targets || targets.length === 0) return resolve();
     const sock = createSocket('udp4');
     let sent = 0;
+    let pending = 0;
+    let finishedDispatch = false;
+    let closed = false;
     const buf = Buffer.alloc(1, 0);
+
+    const tryFinish = () => {
+      if (finishedDispatch && pending <= 0 && !closed) {
+        closed = true;
+        try { sock.close(); } catch {}
+        setTimeout(resolve, 300);
+      }
+    };
+
     const sendNext = () => {
       const batch = targets.slice(sent, sent + 50);
-      if (batch.length === 0) { sock.close(); setTimeout(resolve, 300); return; }
+      if (batch.length === 0) {
+        finishedDispatch = true;
+        tryFinish();
+        return;
+      }
       sent += batch.length;
       for (const ip of batch) {
-        sock.send(buf, 0, 1, 9, ip, (err) => {});
+        pending++;
+        sock.send(buf, 0, 1, 9, ip, () => {
+          pending--;
+          tryFinish();
+        });
       }
       setImmediate(sendNext);
     };
-    sock.on('error', () => { try { sock.close(); } catch {} resolve(); });
+    sock.on('error', () => {
+      if (!closed) { closed = true; try { sock.close(); } catch {} resolve(); }
+    });
     sock.bind(() => sendNext());
   });
 }
 
 function parseArpTable() {
   try {
-    const output = execSync('arp -a', { encoding: 'utf8', timeout: 8000 });
+    const output = execSync('arp -a', { encoding: 'utf8', timeout: 8000, windowsHide: true });
     const devices = [];
+    const seen = new Set();
     const lines = output.split('\n');
+    // Matches both Windows ("192.168.1.1  aa-bb-cc-dd-ee-ff  dynamic")
+    // and Linux/macOS ("? (192.168.1.1) at aa:bb:cc:dd:ee:ff [ether] on eth0")
+    const lineRe = /\(?(\d{1,3}(?:\.\d{1,3}){3})\)?\s+(?:at\s+)?([0-9a-f]{1,2}[:-](?:[0-9a-f]{1,2}[:-]){4}[0-9a-f]{1,2})/i;
     for (const line of lines) {
-      const parts = line.trim().split(/\s+/);
-      if (parts.length >= 3 && parts[0].match(/^\d+\.\d+\.\d+\.\d+$/)) {
-        const ip = parts[0];
-        let mac = parts[1] || '';
-        if (!mac || mac === 'ff-ff-ff-ff-ff-ff' || mac.startsWith('00-00-00')) continue;
-        const firstOctet = parseInt(ip.split('.')[0]);
-        if (firstOctet >= 224) continue;
-        devices.push({ ip, mac: mac.replace(/-/g, ':').toLowerCase() });
-      }
+      const m = line.match(lineRe);
+      if (!m) continue;
+      const ip = m[1];
+      if (!net.isIPv4(ip) || seen.has(ip)) continue;
+      const firstOctet = parseInt(ip.split('.')[0], 10);
+      if (firstOctet >= 224 || firstOctet === 0 || firstOctet === 127) continue;
+      const mac = m[2].split(/[:-]/).map(b => b.padStart(2, '0')).join(':').toLowerCase();
+      if (mac === 'ff:ff:ff:ff:ff:ff' || mac === '00:00:00:00:00:00' || mac.startsWith('01:00:5e') || mac.startsWith('33:33:')) continue;
+      seen.add(ip);
+      devices.push({ ip, mac });
     }
     return devices;
-  } catch (e) {
+  } catch {
     return [];
   }
 }
 
-function resolveHostname(ip) {
+async function resolveHostname(ip) {
+  if (!net.isIP(ip)) return '';
   try {
-    const result = execSync(
-      process.platform === 'win32' ? `nslookup ${ip} 2>nul` : `nslookup ${ip} 2>/dev/null`,
-      { encoding: 'utf8', timeout: 3000 }
-    );
-    const match = result.match(/(?:Name|名称):\s*(\S+)/i);
-    return match ? match[1].replace(/\.$/, '') : '';
-  } catch {
-    return '';
-  }
+    const hostnames = await Promise.race([
+      dnsPromises.reverse(ip),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+    ]);
+    if (Array.isArray(hostnames) && hostnames[0]) {
+      return String(hostnames[0]).replace(/\.$/, '');
+    }
+  } catch {}
+  return new Promise((resolve) => {
+    execFile('nslookup', [ip], { encoding: 'utf8', timeout: 2500, windowsHide: true }, (err, stdout) => {
+      if (err || !stdout) return resolve('');
+      const match = stdout.match(/(?:Name|名称):\s*(\S+)/i);
+      resolve(match ? match[1].replace(/\.$/, '') : '');
+    });
+  });
 }
 
 function parseIPv6Neighbors() {
   const results = [];
+  const seen = new Set();
   try {
     const cmd = process.platform === 'win32'
       ? 'netsh interface ipv6 show neighbors'
       : 'ip -6 neigh';
-    const output = execSync(cmd, { encoding: 'utf8', timeout: 5000 });
+    const output = execSync(cmd, { encoding: 'utf8', timeout: 5000, windowsHide: true });
     const lines = output.split('\n');
+    const macRe = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
     for (const line of lines) {
       const raw = line.trim();
       if (!raw) continue;
@@ -158,18 +197,18 @@ function parseIPv6Neighbors() {
       if (parts.length < 2) continue;
       let ipStr = '', macStr = '';
       for (const p of parts) {
-        if (p.includes(':') && !p.includes('-') && /^[0-9a-f:]+$/i.test(p) && p.includes('::')) {
-          // IPv6 address contains at least one "::" or enough colons
-          const colons = (p.match(/:/g) || []).length;
-          if (colons >= 2) ipStr = p;
-        }
-        // MAC in Windows: xx-xx-xx-xx-xx-xx; Linux: xx:xx:xx...
-        if (p.includes('-') && p.length >= 11) {
+        if (!macStr && macRe.test(p)) {
           macStr = p.replace(/-/g, ':').toLowerCase();
+          continue;
+        }
+        if (!ipStr && p.includes(':')) {
+          const cleanIp = p.split('%')[0];
+          if (net.isIPv6(cleanIp)) ipStr = cleanIp.toLowerCase();
         }
       }
-      if (ipStr && macStr && !ipStr.startsWith('ff0')) {
+      if (ipStr && macStr && !ipStr.startsWith('ff') && !seen.has(ipStr)) {
         if (macStr !== '00:00:00:00:00:00' && macStr !== 'ff:ff:ff:ff:ff:ff') {
+          seen.add(ipStr);
           results.push({ ip: ipStr, mac: macStr });
         }
       }
@@ -182,16 +221,17 @@ function parseIPv6Neighbors() {
 // Pings target and extracts TTL to guess OS. Zero service dependency.
 function detectTTL(ip, timeout = 3000) {
   return new Promise((resolve) => {
-    const cmd = process.platform === 'win32'
-      ? `ping -n 1 -w ${timeout} ${ip}`
-      : `ping -c 1 -W ${Math.ceil(timeout / 1000)} ${ip}`;
-    exec(cmd, { timeout: timeout + 500, stdio: 'pipe' }, (err, stdout) => {
+    if (!net.isIP(ip)) return resolve({ reachable: false, ttl: 0 });
+    const safeTimeout = Math.min(10000, Math.max(200, parseInt(timeout, 10) || 2000));
+    const args = process.platform === 'win32'
+      ? ['-n', '1', '-w', String(safeTimeout), ip]
+      : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), ip];
+    execFile('ping', args, { timeout: safeTimeout + 1000, windowsHide: true }, (_err, stdout) => {
       const output = stdout || '';
-      const ttlMatch = output.match(/TTL[= ](\d+)/i) || output.match(/ttl[= ](\d+)/);
+      const ttlMatch = output.match(/TTL[= ](\d+)/i);
       if (ttlMatch) return resolve({ ttl: parseInt(ttlMatch[1], 10), reachable: true });
       const hlimMatch = output.match(/hlim[= ](\d+)/i);
       if (hlimMatch) return resolve({ ttl: parseInt(hlimMatch[1], 10), reachable: true });
-      if (output.includes('Reply from') || output.includes('回复')) return resolve({ reachable: true, ttl: 0 });
       resolve({ reachable: false, ttl: 0 });
     });
   });
@@ -224,6 +264,32 @@ function guessOSFromTTL(ttl, deviceType, vendor) {
 // ── mDNS Discovery ──────────────────────────────────────────
 // Queries both _services._dns-sd._udp.local (service types) and
 // _device-info._tcp.local (device names from Apple/Android).
+// Decode RFC 1035 DNS name with compression pointer support
+function decodeDnsName(msg, startOffset) {
+  const labels = [];
+  let offset = startOffset;
+  let endOffset = -1;
+  let jumps = 0;
+  while (offset < msg.length && jumps < 20) {
+    const len = msg[offset];
+    if (len === 0) {
+      if (endOffset === -1) endOffset = offset + 1;
+      break;
+    }
+    if ((len & 0xc0) === 0xc0) {
+      if (offset + 1 >= msg.length) break;
+      if (endOffset === -1) endOffset = offset + 2;
+      offset = ((len & 0x3f) << 8) | msg[offset + 1];
+      jumps++;
+      continue;
+    }
+    if (offset + 1 + len > msg.length) break;
+    labels.push(msg.slice(offset + 1, offset + 1 + len).toString('utf8'));
+    offset += 1 + len;
+  }
+  return { name: labels.join('.'), nextOffset: endOffset === -1 ? offset + 1 : endOffset };
+}
+
 function queryMdns() {
   return new Promise((resolve) => {
     try {
@@ -233,21 +299,20 @@ function queryMdns() {
     try {
       const socket = createSocket({ type: 'udp4', reuseAddr: true });
 
-      // Query 1: _services._dns-sd._udp.local PTR
+      // Use QU bit (0x8001) so responders reply via unicast to our ephemeral port
       const q1 = Buffer.from([
         0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x07, 0x5f, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x73,
         0x07, 0x5f, 0x64, 0x6e, 0x73, 0x2d, 0x73, 0x64,
         0x04, 0x5f, 0x75, 0x64, 0x70, 0x05, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
-        0x00, 0x00, 0x0c, 0x00, 0x01,
+        0x00, 0x00, 0x0c, 0x80, 0x01,
       ]);
 
-      // Query 2: _device-info._tcp.local PTR
       const q2 = Buffer.from([
         0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x0c, 0x5f, 0x64, 0x65, 0x76, 0x69, 0x63, 0x65, 0x2d, 0x69, 0x6e, 0x66, 0x6f,
         0x04, 0x5f, 0x74, 0x63, 0x70, 0x05, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
-        0x00, 0x00, 0x0c, 0x00, 0x01,
+        0x00, 0x00, 0x0c, 0x80, 0x01,
       ]);
 
       socket.on('error', () => { try { socket.close(); } catch {} });
@@ -265,20 +330,46 @@ function queryMdns() {
         socket.send(q1, 0, q1.length, 5353, '224.0.0.251', () => {});
         socket.send(q2, 0, q2.length, 5353, '224.0.0.251', () => {});
       });
-      const timer = setTimeout(finish, 2000);
+      setTimeout(finish, 2000);
 
       socket.on('message', (msg, rinfo) => {
         try {
-          let names = '';
-          for (let i = 12; i < msg.length;) {
-            const len = msg[i];
-            if (len === 0) break;
-            names += msg.slice(i + 1, i + 1 + len).toString() + '.';
-            i += len + 1;
+          if (msg.length < 12) return;
+          const qdCount = msg.readUInt16BE(4);
+          const anCount = msg.readUInt16BE(6);
+          const arCount = msg.readUInt16BE(10);
+          let off = 12;
+          // Skip Question section
+          for (let q = 0; q < qdCount && off < msg.length; q++) {
+            const dec = decodeDnsName(msg, off);
+            off = dec.nextOffset + 4; // qtype + qclass
           }
-          const name = names.replace(/\.$/, '').trim();
-          if (name && !results.some(r => r.name === name && r.ip === rinfo.address)) {
-            results.push({ ip: rinfo.address, name });
+          // Parse Answer & Additional RRs
+          const totalRR = anCount + arCount;
+          for (let r = 0; r < totalRR && off < msg.length; r++) {
+            const dec = decodeDnsName(msg, off);
+            off = dec.nextOffset;
+            if (off + 10 > msg.length) break;
+            const rtype = msg.readUInt16BE(off);
+            const rdlen = msg.readUInt16BE(off + 8);
+            const rdataStart = off + 10;
+            off = rdataStart + rdlen;
+            if (off > msg.length) break;
+
+            let candidate = '';
+            if (rtype === 1 && dec.name && !dec.name.startsWith('_')) {
+              candidate = dec.name.replace(/\.local$/i, '');
+            } else if (rtype === 12 && rdlen > 0) {
+              const ptr = decodeDnsName(msg, rdataStart).name;
+              if (ptr && !ptr.startsWith('_')) candidate = ptr.split('.')[0];
+            } else if (rtype === 33 && rdlen > 6) {
+              const target = decodeDnsName(msg, rdataStart + 6).name;
+              if (target && !target.startsWith('_')) candidate = target.replace(/\.local$/i, '');
+            }
+            candidate = candidate.trim();
+            if (candidate && !results.some(x => x.ip === rinfo.address && x.name === candidate)) {
+              results.push({ ip: rinfo.address, name: candidate });
+            }
           }
         } catch {}
       });
@@ -288,18 +379,22 @@ function queryMdns() {
 
 // ── NetBIOS Name Query ──────────────────────────────────────
 function queryNetBIOS(ip) {
-  try {
-    const enabled = getSetting('identify.netbios');
-    if (enabled !== 'true' && enabled !== true) return '';
-  } catch { return ''; }
-  try {
-    const cmd = process.platform === 'win32'
-      ? `nbtstat -a ${ip} 2>nul`
-      : `nmblookup -A ${ip} 2>/dev/null`;
-    const output = execSync(cmd, { encoding: 'utf8', timeout: 5000 });
-    const match = output.match(/([\w-]+)\s+<00>\s+UNIQUE/i);
-    return match ? match[1].trim() : '';
-  } catch { return ''; }
+  return new Promise((resolve) => {
+    try {
+      const enabled = getSetting('identify.netbios');
+      if (enabled !== 'true' && enabled !== true) return resolve('');
+    } catch { return resolve(''); }
+    if (!net.isIP(ip)) return resolve('');
+
+    const bin = process.platform === 'win32' ? 'nbtstat' : 'nmblookup';
+    // On Windows, -A queries by IP address (-a queries by hostname)
+    const args = ['-A', ip];
+    execFile(bin, args, { encoding: 'utf8', timeout: 4000, windowsHide: true }, (_err, stdout) => {
+      if (!stdout) return resolve('');
+      const match = stdout.match(/([\w-]+)\s+<00>\s+(?:UNIQUE|唯一)/i);
+      resolve(match ? match[1].trim() : '');
+    });
+  });
 }
 
 // ── HTTP Page Title Grab + Device Fingerprinting ───────────
@@ -311,21 +406,29 @@ async function grabHttpInfo(ip) {
 
   async function fetchEndpoint(path, timeout = 3000) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
       try {
-        const req = http.get(`http://${ip}${path}`, { timeout }, (res) => {
+        const req = http.get({ hostname: ip, port: 80, path, timeout }, (res) => {
           let body = '';
-          res.on('data', chunk => { body += chunk; if (body.length > 65536) req.destroy(); });
+          res.on('data', chunk => {
+            body += chunk;
+            if (body.length >= 65536) {
+              finish({ statusCode: res.statusCode, headers: res.headers, body: body.slice(0, 8192) });
+              req.destroy();
+            }
+          });
           res.on('end', () => {
-            resolve({
+            finish({
               statusCode: res.statusCode,
               headers: res.headers,
               body: body.slice(0, 8192),
             });
           });
         });
-        req.on('error', () => resolve(null));
-        req.on('timeout', () => { req.destroy(); resolve(null); });
-      } catch { resolve(null); }
+        req.on('error', () => finish(null));
+        req.on('timeout', () => { req.destroy(); finish(null); });
+      } catch { finish(null); }
     });
   }
 
@@ -739,12 +842,8 @@ const OUI_DB = {
   '34CE00': { vendor: 'Yeelight', type: 'iot' },
   // ── Roborock ──
   'B04A34': { vendor: 'Roborock', type: 'iot' },
-  // ── Nvidia Shield ──
-  '00D9D1': { vendor: 'NVIDIA', type: 'smart' },
   // ── Apple TV ──
   '10B9E7': { vendor: 'Apple', type: 'smart' },
-  // ── Fire TV ──
-  'A0E4CB': { vendor: 'Amazon', type: 'smart' },
   // ── Logitech ──
   '046D36': { vendor: 'Logitech', type: 'iot' },
   // ── Arlo ──
@@ -837,20 +936,23 @@ async function scanDevicePorts(ip, maxConcurrent = 5, probeTimeout = 800, retrie
       }
     }
   } catch {}
+  const safeConc = Math.max(1, Math.min(parseInt(maxConcurrent, 10) || 5, 50));
+  const safeTimeout = Math.max(200, Math.min(parseInt(probeTimeout, 10) || 800, 10000));
+  const safeRetries = Math.max(1, Math.min(parseInt(retries, 10) || 1, 5));
   const results = [];
-  for (let attempt = 0; attempt < retries; attempt++) {
+  for (let attempt = 0; attempt < safeRetries; attempt++) {
     const batchResults = [];
-    for (let i = 0; i < portList.length; i += maxConcurrent) {
-      const batch = portList.slice(i, i + maxConcurrent);
+    for (let i = 0; i < portList.length; i += safeConc) {
+      const batch = portList.slice(i, i + safeConc);
       const br = await Promise.all(
-        batch.map(p => tcpProbe(ip, p.port, probeTimeout).then(open => open ? { port: p.port, service: p.service, protocol: 'tcp' } : null))
+        batch.map(p => tcpProbe(ip, p.port, safeTimeout).then(open => open ? { port: p.port, service: p.service, protocol: 'tcp' } : null))
       );
       batchResults.push(...br.filter(Boolean));
     }
     for (const r of batchResults) {
       if (!results.some(ex => ex.port === r.port)) results.push(r);
     }
-    if (attempt < retries - 1) {
+    if (attempt < safeRetries - 1) {
       await new Promise(r => setTimeout(r, 200));
     }
   }
@@ -863,8 +965,8 @@ function logActivity(ip, eventType, oldValue, newValue) {
     'INSERT INTO activity_log (device_ip, event_type, old_value, new_value) VALUES (?, ?, ?, ?)',
     [ip, eventType, String(oldValue || ''), String(newValue || '')]
   );
-  const dev = queryOne('SELECT hostname, vendor FROM devices WHERE ip = ?', [ip]);
-  notify(eventType, { ip, hostname: dev?.hostname || '', vendor: dev?.vendor || '', oldValue: String(oldValue || ''), newValue: String(newValue || '') });
+  const dev = queryOne('SELECT hostname, vendor, last_seen FROM devices WHERE ip = ?', [ip]);
+  notify(eventType, { ip, hostname: dev?.hostname || '', vendor: dev?.vendor || '', lastSeen: dev?.last_seen, oldValue: String(oldValue || ''), newValue: String(newValue || '') });
 }
 
 function getActivityLog(ip, limit = 50) {
@@ -876,19 +978,34 @@ function getActivityLog(ip, limit = 50) {
 
 // ── Wake-on-LAN ─────────────────────────────────────────────
 function sendWoL(mac) {
-  try {
-    const cleanMac = mac.replace(/[:-]/g, '');
-    if (cleanMac.length !== 12) return false;
-    const magic = Buffer.from('ff'.repeat(6) + cleanMac.repeat(16), 'hex');
-    const socket = createSocket('udp4');
-    socket.on('error', () => { try { socket.close(); } catch {} });
-    socket.send(magic, 0, magic.length, 9, '255.255.255.255', (err) => {
-      socket.close();
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return new Promise((resolve) => {
+    try {
+      const cleanMac = String(mac || '').replace(/[:-]/g, '');
+      if (!/^[0-9a-fA-F]{12}$/.test(cleanMac)) return resolve(false);
+      const magic = Buffer.from('ff'.repeat(6) + cleanMac.repeat(16), 'hex');
+      const socket = createSocket('udp4');
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        try { socket.close(); } catch {}
+        resolve(ok);
+      };
+      socket.on('error', () => done(false));
+      socket.bind(() => {
+        try {
+          socket.setBroadcast(true);
+          socket.send(magic, 0, magic.length, 9, '255.255.255.255', (err) => {
+            done(!err);
+          });
+        } catch {
+          done(false);
+        }
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 // ── SNMP Probe (best-effort, no credentials) ──────────────────
@@ -969,14 +1086,14 @@ function parseSysDescr(sysDescr, vendor) {
     if (m) { info.model = m[0].trim(); break; }
   }
 
-  if (desc.includes('linux')) info.os = 'Linux';
-  else if (desc.includes('windows')) info.os = 'Windows';
+  if (desc.includes('openwrt')) info.os = 'OpenWrt';
   else if (desc.includes('routeros') || desc.includes('mikrotik')) info.os = 'RouterOS';
-  else if (desc.includes('openwrt')) info.os = 'OpenWrt';
   else if (desc.includes('synology') || desc.includes('dsm')) info.os = 'DSM';
+  else if (desc.includes('linux')) info.os = 'Linux';
+  else if (desc.includes('windows')) info.os = 'Windows';
 
   // Hardware hints from sysDescr
-  const cpuMatch = desc.match(/([\d.]+)\s*GHz/);
+  const cpuMatch = desc.match(/([\d.]+)\s*ghz/i);
   if (cpuMatch) info.cpu = cpuMatch[0];
   const memMatch = desc.match(/(\d+)\s*(MB|GB|TB)\s*(RAM|memory)/i);
   if (memMatch) info.memory = memMatch[0];
@@ -1020,7 +1137,7 @@ async function querySSDP(timeoutMs = 3000) {
       const devices = [];
       for (const [url, ip] of locationMap) {
         try {
-          const xmlData = await fetchXmlDescription(url);
+          const xmlData = await fetchXmlDescription(url, ip);
           if (xmlData && xmlData.friendlyName) {
             xmlData.ip = ip;
             devices.push(xmlData);
@@ -1059,33 +1176,53 @@ async function querySSDP(timeoutMs = 3000) {
   });
 }
 
-function fetchXmlDescription(url) {
+function fetchXmlDescription(url, expectedIp) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
     try {
-      const req = http.get(url, { timeout: 2000 }, (res) => {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return finish(null);
+      // SSRF guard: LOCATION host must match the UDP responder's IP
+      if (expectedIp && parsed.hostname !== expectedIp) return finish(null);
+      const mod = parsed.protocol === 'https:' ? https : http;
+      const parseXml = (body) => {
+        const result = {};
+        const patterns = {
+          friendlyName: /<friendlyName>([^<]+)<\/friendlyName>/i,
+          manufacturer: /<manufacturer>([^<]+)<\/manufacturer>/i,
+          modelName: /<modelName>([^<]+)<\/modelName>/i,
+          modelNumber: /<modelNumber>([^<]+)<\/modelNumber>/i,
+          serialNumber: /<serialNumber>([^<]+)<\/serialNumber>/i,
+          firmwareVersion: /<firmwareVersion>([^<]+)<\/firmwareVersion>/i,
+          deviceType: /<deviceType>([^<]+)<\/deviceType>/i,
+        };
+        for (const [key, re] of Object.entries(patterns)) {
+          const m = body.match(re);
+          if (m) result[key] = m[1].trim();
+        }
+        return result.friendlyName ? result : null;
+      };
+      const req = mod.get({
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        timeout: 2000,
+        rejectUnauthorized: false,
+      }, (res) => {
         let body = '';
-        res.on('data', c => { body += c; if (body.length > 65536) req.destroy(); });
-        res.on('end', () => {
-          const result = {};
-          const patterns = {
-            friendlyName: /<friendlyName>([^<]+)<\/friendlyName>/i,
-            manufacturer: /<manufacturer>([^<]+)<\/manufacturer>/i,
-            modelName: /<modelName>([^<]+)<\/modelName>/i,
-            modelNumber: /<modelNumber>([^<]+)<\/modelNumber>/i,
-            serialNumber: /<serialNumber>([^<]+)<\/serialNumber>/i,
-            firmwareVersion: /<firmwareVersion>([^<]+)<\/firmwareVersion>/i,
-            deviceType: /<deviceType>([^<]+)<\/deviceType>/i,
-          };
-          for (const [key, re] of Object.entries(patterns)) {
-            const m = body.match(re);
-            if (m) result[key] = m[1].trim();
+        res.on('data', c => {
+          body += c;
+          if (body.length >= 65536) {
+            finish(parseXml(body));
+            req.destroy();
           }
-          resolve(result.friendlyName ? result : null);
         });
+        res.on('end', () => finish(parseXml(body)));
       });
-      req.on('error', () => resolve(null));
-      req.on('timeout', () => { req.destroy(); resolve(null); });
-    } catch { resolve(null); }
+      req.on('error', () => finish(null));
+      req.on('timeout', () => { req.destroy(); finish(null); });
+    } catch { finish(null); }
   });
 }
 
@@ -1259,7 +1396,7 @@ async function enrichScanResults(devices) {
         const merged = mergeHwInfo(sr.ip, hwInfo);
         runSql("UPDATE devices SET hw_info = ? WHERE ip = ?", [JSON.stringify(merged), sr.ip]);
       }
-      if (sr.friendlyName && (!dev.hostname || dev.hostname === dev.ip)) {
+      if (sr.friendlyName && (!dev.hostname || dev.hostname === sr.ip)) {
         runSql("UPDATE devices SET hostname = ? WHERE ip = ?", [sr.friendlyName.slice(0, 100), sr.ip]);
       }
     }
@@ -1269,7 +1406,7 @@ async function enrichScanResults(devices) {
   const netbiosTargets = devices.filter(d => !d.is_local && d.is_online);
   for (const d of netbiosTargets) {
     try {
-      const nbName = queryNetBIOS(d.ip);
+      const nbName = await queryNetBIOS(d.ip);
       if (nbName) {
         const dev = queryOne('SELECT id, hostname FROM devices WHERE ip = ?', [d.ip]);
         if (dev && (!dev.hostname || dev.hostname === '' || dev.hostname === d.ip)) {
@@ -1315,19 +1452,22 @@ async function enrichScanResults(devices) {
           encoding: 'utf8', timeout: 60000, stdio: 'pipe',
         });
         const nmapOutput = nmapResult.stdout || '';
+        const blocks = nmapOutput.split(/(?=^Nmap scan report for )/m);
         for (const d of onlineDevices) {
-          const lines = nmapOutput.split('\n');
-          let inBlock = false, osGuess = '';
-          for (const line of lines) {
-            if (line.includes(d.ip)) { inBlock = true; continue; }
-            if (inBlock && line.includes('OS details:')) {
-              osGuess = line.split('OS details:')[1]?.trim().slice(0, 100) || '';
+          const escapedIp = d.ip.replace(/\./g, '\\.');
+          const ipTokenRe = new RegExp(`(?<![\\d.])${escapedIp}(?![\\d.])`);
+          let osGuess = '';
+          for (const block of blocks) {
+            const firstLine = block.split('\n')[0] || '';
+            if (!ipTokenRe.test(firstLine)) continue;
+            const osMatch = block.match(/OS details:\s*(.+)/);
+            if (osMatch) {
+              osGuess = osMatch[1].trim().slice(0, 100);
               break;
             }
-            if (inBlock && line.match(/^\d+\.\d+\.\d+\.\d+/) && !line.includes(d.ip)) { inBlock = false; }
           }
           if (osGuess) {
-            runSql("UPDATE devices SET os_info = ? WHERE ip = ?", [osGuess, d.ip]);
+            runSql("UPDATE devices SET os_info = ? WHERE ip = ? AND (identified_by IS NULL OR identified_by != 'manual')", [osGuess, d.ip]);
           }
         }
       }
@@ -1336,56 +1476,64 @@ async function enrichScanResults(devices) {
 }
 
 
+// Expand CIDR into valid host IPv4 strings (masks host bits properly, rejects > /20)
+function expandSubnetIps(subnets, maxPerSubnet = 4094) {
+  const allIps = [];
+  const seen = new Set();
+  for (const subnet of subnets) {
+    if (typeof subnet !== 'string') continue;
+    const [netStr, prefixStr] = subnet.trim().split('/');
+    if (!net.isIPv4(netStr)) continue;
+    const prefixLen = prefixStr !== undefined ? parseInt(prefixStr, 10) : 24;
+    if (!Number.isInteger(prefixLen) || prefixLen < 20 || prefixLen > 32) {
+      console.warn(`[CIDR] Skipping ${subnet}: unsupported prefix /${prefixLen} (supported: /20-/32)`);
+      continue;
+    }
+    const netParts = netStr.split('.').map(Number);
+    const ipInt = (((netParts[0] << 24) >>> 0) | (netParts[1] << 16) | (netParts[2] << 8) | netParts[3]) >>> 0;
+    if (prefixLen === 32) {
+      if (!seen.has(netStr)) { seen.add(netStr); allIps.push(netStr); }
+      continue;
+    }
+    const mask = (prefixLen === 0 ? 0 : (~0 << (32 - prefixLen))) >>> 0;
+    const networkInt = (ipInt & mask) >>> 0;
+    const hostCount = Math.pow(2, 32 - prefixLen);
+    const first = prefixLen === 31 ? 0 : 1;
+    const last = prefixLen === 31 ? 1 : Math.min(hostCount - 2, maxPerSubnet);
+    for (let i = first; i <= last; i++) {
+      const cur = (networkInt + i) >>> 0;
+      const ip = `${(cur >>> 24) & 0xFF}.${(cur >>> 16) & 0xFF}.${(cur >>> 8) & 0xFF}.${cur & 0xFF}`;
+      if (!seen.has(ip)) { seen.add(ip); allIps.push(ip); }
+    }
+  }
+  return allIps;
+}
+
 // ── ICMP Ping Sweep ──────────────────────────────────────────────
-// Pings all IPs in a subnet range, returns list of responsive IPs.
-function pingSweepSubnets(subnets, timeout, concurrency) {
-  return new Promise((resolve) => {
-    const allIps = [];
-    for (const subnet of subnets) {
-      const [net, prefix] = subnet.split('/');
-      const prefixLen = parseInt(prefix) || 24;
-      if (32 - prefixLen > 20) {
-        console.warn(`[Ping Sweep] Skipping ${subnet}: prefix /${prefixLen} too large (> /20), max 4094 hosts`);
-        continue;
-      }
-      const netParts = net.split('.').map(Number);
-      const hostCount = Math.pow(2, 32 - prefixLen);
-      const startIp = (netParts[0] << 24) | (netParts[1] << 16) | (netParts[2] << 8) | netParts[3];
-      for (let i = 1; i < hostCount - 1; i++) {
-        const ipInt = startIp + i;
-        const ip = `${(ipInt >> 24) & 0xFF}.${(ipInt >> 16) & 0xFF}.${(ipInt >> 8) & 0xFF}.${ipInt & 0xFF}`;
-        allIps.push(ip);
-      }
-    }
+// Async non-blocking ping sweep across subnet ranges.
+async function pingSweepSubnets(subnets, timeout, concurrency) {
+  const allIps = expandSubnetIps(subnets, 4094);
+  const safeTimeout = Math.min(5000, Math.max(300, parseInt(timeout, 10) || 1500));
+  const safeConc = Math.max(1, Math.min(parseInt(concurrency, 10) || 20, 64));
 
-    const pingOne = (ip) => new Promise((r) => {
-      try {
-        const cmd = process.platform === 'win32'
-          ? `ping -n 1 -w ${timeout} ${ip}`
-          : `ping -c 1 -W ${Math.ceil(timeout / 1000)} ${ip}`;
-        execSync(cmd, { timeout: timeout + 500, stdio: 'pipe' });
-        r(ip);
-      } catch { r(null); }
+  const pingOne = (ip) => new Promise((r) => {
+    const args = process.platform === 'win32'
+      ? ['-n', '1', '-w', String(safeTimeout), ip]
+      : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), ip];
+    execFile('ping', args, { timeout: safeTimeout + 1000, windowsHide: true }, (_err, stdout) => {
+      const out = stdout || '';
+      if (/TTL[= ]\d+/i.test(out) || /hlim[= ]\d+/i.test(out)) return r(ip);
+      r(null);
     });
-
-    const results = [];
-    let idx = 0;
-
-    function nextBatch() {
-      const batch = allIps.slice(idx, idx + concurrency);
-      if (batch.length === 0) {
-        resolve(results.filter(Boolean));
-        return;
-      }
-      idx += concurrency;
-      Promise.all(batch.map(pingOne)).then(batchResults => {
-        results.push(...batchResults);
-        nextBatch();
-      });
-    }
-
-    nextBatch();
   });
+
+  const results = [];
+  for (let i = 0; i < allIps.length; i += safeConc) {
+    const batch = allIps.slice(i, i + safeConc);
+    const batchResults = await Promise.all(batch.map(pingOne));
+    for (const ip of batchResults) if (ip) results.push(ip);
+  }
+  return results;
 }
 
 // 扫描互斥锁：手动扫描与定时扫描不可并发，防止 offline 误判与通知风暴
@@ -1464,10 +1612,12 @@ async function scanLANGo() {
 
   const newDeviceIps = new Set();
   for (const d of filtered) {
-    const exists = queryOne('SELECT id, open_ports FROM devices WHERE ip = ?', [d.ip]);
+    const exists = queryOne('SELECT id, open_ports, hw_info, identified_by, vendor, device_type, os_info FROM devices WHERE ip = ?', [d.ip]);
+    if (d.is_online) clearOfflineTracker(d.ip);
     if (exists) {
       let oldPorts = [];
       try { const p = JSON.parse(exists.open_ports || '[]'); oldPorts = Array.isArray(p) ? p : []; } catch {}
+      const effectivePorts = (Array.isArray(d.open_ports) && d.open_ports.length > 0) ? d.open_ports : oldPorts;
       const newPortNums = new Set((d.open_ports || []).map(p => p.port));
       const oldPortNums = new Set(oldPorts.map(p => p.port));
       const addedPorts = [...newPortNums].filter(p => !oldPortNums.has(p));
@@ -1478,25 +1628,44 @@ async function scanLANGo() {
         const dev = queryOne('SELECT hostname, vendor FROM devices WHERE ip = ?', [d.ip]);
         notify('port_scan', { ip: d.ip, hostname: dev?.hostname || '', vendor: dev?.vendor || '', oldValue: JSON.stringify(oldPorts.map(p => p.port)), newValue: JSON.stringify(addedPorts) });
       }
-      runSql(`UPDATE devices SET mac=?, hostname=COALESCE(NULLIF(?,''),hostname),
-        vendor=?, device_type=?, os_info=COALESCE(NULLIF(?,''),os_info),
-        open_ports=?, hw_info=?, source=?,
-        last_seen=datetime('now','localtime'), is_online=1 WHERE ip=?`,
-        [d.mac, d.hostname, d.vendor, d.device_type, d.os,
-         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source, d.ip]);
+      let existingHw = {};
+      try { existingHw = JSON.parse(exists.hw_info || '{}'); } catch {}
+      const mergedHw = { ...existingHw, ...(d.hw_info || {}) };
+      const isManual = exists.identified_by === 'manual';
+      const nextVendor = (d.vendor && d.vendor !== 'Unknown') ? d.vendor : (exists.vendor || 'Unknown');
+      const nextType = isManual
+        ? exists.device_type
+        : ((d.device_type && d.device_type !== 'unknown') ? d.device_type : (exists.device_type || 'unknown'));
+      const nextOs = isManual
+        ? exists.os_info
+        : ((d.os && d.os !== 'unknown' && d.os !== 'Unknown') ? d.os : (exists.os_info || ''));
+      runSql(`UPDATE devices SET
+        mac = COALESCE(NULLIF(?, ''), mac),
+        hostname = COALESCE(NULLIF(?, ''), hostname),
+        vendor = ?,
+        device_type = ?,
+        os_info = ?,
+        open_ports = ?,
+        hw_info = ?,
+        source = ?,
+        last_seen = CASE WHEN ? = 1 THEN datetime('now','localtime') ELSE last_seen END,
+        is_online = ?
+        WHERE ip = ?`,
+        [d.mac, d.hostname, nextVendor, nextType, nextOs,
+         JSON.stringify(effectivePorts), JSON.stringify(mergedHw), d.source, d.is_online ? 1 : 0, d.is_online ? 1 : 0, d.ip]);
     } else {
       runSql(`INSERT INTO devices (ip, mac, hostname, vendor, device_type, os_info,
-        open_ports, hw_info, source, is_online) VALUES (?,?,?,?,?,?,?,?,?,1)`,
+        open_ports, hw_info, source, is_online) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         [d.ip, d.mac, d.hostname, d.vendor, d.device_type, d.os,
-         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source]);
+         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source, d.is_online ? 1 : 0]);
       newDeviceIps.add(d.ip);
     }
   }
 
   const allIps = queryAll("SELECT ip, mac FROM devices WHERE is_online = 1");
-  const scannedIps = new Set(filtered.map(d => d.ip));
+  const onlineScannedIps = new Set(filtered.filter(d => d.is_online).map(d => d.ip));
   for (const row of allIps) {
-    if (scannedIps.has(row.ip)) continue;
+    if (onlineScannedIps.has(row.ip)) continue;
     if (excludeIps.has(row.ip)) continue;
     if (row.mac && excludeMacs.has(row.mac.toLowerCase())) continue;
     runSql("UPDATE devices SET is_online = 0 WHERE ip = ?", [row.ip]);
@@ -1555,10 +1724,12 @@ async function scanLANPython() {
 
   const newDeviceIps = new Set();
   for (const d of filtered) {
-    const exists = queryOne('SELECT id, open_ports FROM devices WHERE ip = ?', [d.ip]);
+    const exists = queryOne('SELECT id, open_ports, hw_info, identified_by, vendor, device_type, os_info FROM devices WHERE ip = ?', [d.ip]);
+    if (d.is_online) clearOfflineTracker(d.ip);
     if (exists) {
       let oldPorts = [];
       try { const p = JSON.parse(exists.open_ports || '[]'); oldPorts = Array.isArray(p) ? p : []; } catch {}
+      const effectivePorts = (Array.isArray(d.open_ports) && d.open_ports.length > 0) ? d.open_ports : oldPorts;
       const newPortNums = new Set((d.open_ports || []).map(p => p.port));
       const oldPortNums = new Set(oldPorts.map(p => p.port));
       const addedPorts = [...newPortNums].filter(p => !oldPortNums.has(p));
@@ -1568,25 +1739,44 @@ async function scanLANPython() {
         const dev = queryOne('SELECT hostname, vendor FROM devices WHERE ip = ?', [d.ip]);
         notify('port_scan', { ip: d.ip, hostname: dev?.hostname || '', vendor: dev?.vendor || '', oldValue: JSON.stringify(oldPorts.map(p => p.port)), newValue: JSON.stringify(addedPorts) });
       }
-      runSql(`UPDATE devices SET mac=?, hostname=COALESCE(NULLIF(?,''),hostname),
-        vendor=?, device_type=?, os_info=COALESCE(NULLIF(?,''),os_info),
-        open_ports=?, hw_info=?, source=?,
-        last_seen=datetime('now','localtime'), is_online=1 WHERE ip=?`,
-        [d.mac, d.hostname, d.vendor, d.device_type, d.os,
-         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source, d.ip]);
+      let existingHw = {};
+      try { existingHw = JSON.parse(exists.hw_info || '{}'); } catch {}
+      const mergedHw = { ...existingHw, ...(d.hw_info || {}) };
+      const isManual = exists.identified_by === 'manual';
+      const nextVendor = (d.vendor && d.vendor !== 'Unknown') ? d.vendor : (exists.vendor || 'Unknown');
+      const nextType = isManual
+        ? exists.device_type
+        : ((d.device_type && d.device_type !== 'unknown') ? d.device_type : (exists.device_type || 'unknown'));
+      const nextOs = isManual
+        ? exists.os_info
+        : ((d.os && d.os !== 'unknown' && d.os !== 'Unknown') ? d.os : (exists.os_info || ''));
+      runSql(`UPDATE devices SET
+        mac = COALESCE(NULLIF(?, ''), mac),
+        hostname = COALESCE(NULLIF(?, ''), hostname),
+        vendor = ?,
+        device_type = ?,
+        os_info = ?,
+        open_ports = ?,
+        hw_info = ?,
+        source = ?,
+        last_seen = CASE WHEN ? = 1 THEN datetime('now','localtime') ELSE last_seen END,
+        is_online = ?
+        WHERE ip = ?`,
+        [d.mac, d.hostname, nextVendor, nextType, nextOs,
+         JSON.stringify(effectivePorts), JSON.stringify(mergedHw), d.source, d.is_online ? 1 : 0, d.is_online ? 1 : 0, d.ip]);
     } else {
       runSql(`INSERT INTO devices (ip, mac, hostname, vendor, device_type, os_info,
-        open_ports, hw_info, source, is_online) VALUES (?,?,?,?,?,?,?,?,?,1)`,
+        open_ports, hw_info, source, is_online) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         [d.ip, d.mac, d.hostname, d.vendor, d.device_type, d.os,
-         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source]);
+         JSON.stringify(d.open_ports), JSON.stringify(d.hw_info), d.source, d.is_online ? 1 : 0]);
       newDeviceIps.add(d.ip);
     }
   }
 
   const allIps = queryAll("SELECT ip, mac FROM devices WHERE is_online = 1");
-  const scannedIps = new Set(filtered.map(d => d.ip));
+  const onlineScannedIps = new Set(filtered.filter(d => d.is_online).map(d => d.ip));
   for (const row of allIps) {
-    if (scannedIps.has(row.ip)) continue;
+    if (onlineScannedIps.has(row.ip)) continue;
     if (excludeIps.has(row.ip)) continue;
     if (row.mac && excludeMacs.has(row.mac.toLowerCase())) continue;
     runSql("UPDATE devices SET is_online = 0 WHERE ip = ?", [row.ip]);
@@ -1623,18 +1813,7 @@ async function scanLANNative() {
 
   const prewarmEnabled = getSetting('scan.arp_prewarm');
   if (scanMethod !== 'ICMP' && (prewarmEnabled !== 'false' && prewarmEnabled !== false)) {
-    const allIps = [];
-    for (const subnet of scanSubnets) {
-      const [net, prefix] = subnet.split('/');
-      const prefixLen = parseInt(prefix) || 24;
-      if (32 - prefixLen > 20) continue;
-      const netParts = net.split('.').map(Number);
-      const hostCount = Math.pow(2, 32 - prefixLen);
-      const startIp = (netParts[0] << 24) | (netParts[1] << 16) | (netParts[2] << 8) | netParts[3];
-      for (let i = 1; i < Math.min(hostCount - 1, 254); i++) {
-        allIps.push(`${(startIp + i >> 24) & 0xFF}.${(startIp + i >> 16) & 0xFF}.${(startIp + i >> 8) & 0xFF}.${(startIp + i) & 0xFF}`);
-      }
-    }
+    const allIps = expandSubnetIps(scanSubnets, 254);
     await prewarmARP(allIps);
   }
 
@@ -1688,7 +1867,7 @@ async function scanLANNative() {
       if (results.find(d => d.ip === ip)) continue;
       const arpMatch = arpDevices.find(d => d.ip === ip);
       const mac = arpMatch ? arpMatch.mac : '';
-      const hostname = resolveHostname(ip);
+      const hostname = await resolveHostname(ip);
       const lookup = lookupMac(mac);
       results.push({
         ip,
@@ -1711,7 +1890,7 @@ async function scanLANNative() {
     results.push({
       ip: gatewayIp,
       mac: gwMac,
-      hostname: resolveHostname(gatewayIp),
+      hostname: await resolveHostname(gatewayIp),
       vendor: gwLookup.vendor,
       device_type: 'router',
       is_online: 1,
@@ -1756,25 +1935,30 @@ async function scanLANNative() {
   const newDeviceIps = new Set();
 
   for (const d of results) {
-    const exists = queryOne('SELECT id FROM devices WHERE ip = ?', [d.ip]);
+    clearOfflineTracker(d.ip);
+    const exists = queryOne('SELECT id, identified_by, device_type FROM devices WHERE ip = ?', [d.ip]);
     if (exists) {
       const src = d.is_local ? 'local' : (d.ip === gatewayIp ? `${sourceLabel}+gateway` : sourceLabel);
-      runSql(`UPDATE devices SET mac = ?, hostname = COALESCE(NULLIF(?,''), hostname), vendor = COALESCE(NULLIF(?,''), vendor), last_seen = datetime('now','localtime'), is_online = 1, source = CASE WHEN source = '' OR source IS NULL THEN ? ELSE source END WHERE ip = ?`,
-        [d.mac, d.hostname, d.vendor, src, d.ip]);
+      const nextType = exists.identified_by === 'manual'
+        ? exists.device_type
+        : ((d.device_type && d.device_type !== 'unknown') ? d.device_type : (exists.device_type || 'unknown'));
+      runSql(`UPDATE devices SET mac = COALESCE(NULLIF(?, ''), mac), hostname = COALESCE(NULLIF(?,''), hostname), vendor = COALESCE(NULLIF(?,''), vendor), device_type = ?, last_seen = datetime('now','localtime'), is_online = 1, source = CASE WHEN source = '' OR source IS NULL THEN ? ELSE source END WHERE ip = ?`,
+        [d.mac, d.hostname, d.vendor, nextType, src, d.ip]);
     } else {
       const src = d.is_local ? 'local' : (d.ip === gatewayIp ? `${sourceLabel}+gateway` : sourceLabel);
-      runSql(`INSERT INTO devices (ip, mac, hostname, vendor, is_online, source) VALUES (?, ?, ?, ?, 1, ?)`,
-        [d.ip, d.mac, d.hostname, d.vendor, src]);
+      runSql(`INSERT INTO devices (ip, mac, hostname, vendor, device_type, is_online, source) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        [d.ip, d.mac, d.hostname, d.vendor, d.device_type || 'unknown', src]);
       newDeviceIps.add(d.ip);
     }
   }
-  const allIps = queryAll("SELECT ip FROM devices WHERE is_online = 1");
+  const allIps = queryAll("SELECT ip, mac FROM devices WHERE is_online = 1");
   const scannedIps = new Set(results.map(d => d.ip));
   for (const row of allIps) {
-    if (!scannedIps.has(row.ip)) {
-      runSql("UPDATE devices SET is_online = 0 WHERE ip = ?", [row.ip]);
-      logActivity(row.ip, 'offline', 'online', 'offline');
-    }
+    if (scannedIps.has(row.ip)) continue;
+    if (excludeIps.has(row.ip)) continue;
+    if (row.mac && excludeMacs.has(row.mac.toLowerCase())) continue;
+    runSql("UPDATE devices SET is_online = 0 WHERE ip = ?", [row.ip]);
+    logActivity(row.ip, 'offline', 'online', 'offline');
   }
   for (const d of results) {
     if (newDeviceIps.has(d.ip)) {
@@ -1797,8 +1981,9 @@ async function scanLANNative() {
 // ── OS Detection ────────────────────────────────────────────
 function detectOSFromHostnameType(hostname, deviceType) {
   const h = (hostname || '').toLowerCase();
+  if (h.includes('iphone') || h.includes('ipad')) return 'iOS';
+  if (h.includes('macbook') || h.includes('imac') || /\bmac\b/.test(h)) return 'macOS';
   if (h.includes('android') || h.includes('phone')) return 'Android';
-  if (h.includes('mac') || h.includes('iphone') || h.includes('ipad')) return 'macOS';
   if (h.includes('win') || h.includes('desktop') || h.includes('pc')) return 'Windows';
   if (h.includes('pi') || h.includes('raspberry')) return 'Linux';
   if (h.includes('nas') || h.includes('synology')) return 'Linux';
@@ -1845,8 +2030,9 @@ function detectOS(vendor, hostname, deviceType) {
     || deviceType === 'gaming' || deviceType === 'printer' || deviceType === 'camera') return 'Embedded';
   if (deviceType === 'nas' || deviceType === 'server') return 'Linux';
 
+  if (h.includes('iphone') || h.includes('ipad')) return 'iOS';
+  if (h.includes('macbook') || h.includes('imac') || /\bmac\b/.test(h)) return 'macOS';
   if (h.includes('android') || h.includes('phone')) return 'Android';
-  if (h.includes('mac') || h.includes('iphone') || h.includes('ipad')) return 'macOS';
   if (h.includes('win') || h.includes('desktop') || h.includes('pc')) return 'Windows';
   if (h.includes('pi') || h.includes('raspberry')) return 'Linux';
   if (h.includes('nas') || h.includes('synology')) return 'Linux';
@@ -1855,12 +2041,11 @@ function detectOS(vendor, hostname, deviceType) {
 }
 
 // ── Device Detail ───────────────────────────────────────────
-export async function getDeviceDetail(id) {
+export function getDeviceDetail(id) {
   const d = queryOne('SELECT * FROM devices WHERE id = ?', [id]);
   if (!d) return null;
   
   const localInfo = getLocalNetworkInfo();
-  const localMac = localInfo.mac;
   const lookup = lookupMac(d.mac);
   const isLocal = d.ip === localInfo.ip;
   const deviceType = d.device_type && d.device_type !== 'unknown'
@@ -1876,9 +2061,8 @@ export async function getDeviceDetail(id) {
   
   const activity = getActivityLog(d.ip, 30);
   
-  const subnetIp = localInfo.ip.split('.').slice(0, 3).join('.');
   const gateway = detectGateway(localInfo);
-  const subnet = `${subnetIp}.0/${localInfo.prefix}`;
+  const subnet = localInfo.subnet;
   
   const scans = queryAll('SELECT * FROM scan_history ORDER BY scanned_at DESC LIMIT 10');
   
@@ -1928,9 +2112,9 @@ export async function getDeviceDetail(id) {
 export async function scanDevicePortsById(id) {
   const d = queryOne('SELECT id, ip FROM devices WHERE id = ?', [id]);
   if (!d) return null;
-  const concurrency = Math.min(parseInt(getSetting('scan.concurrency') || '5'), 20);
-  const timeout = parseInt(getSetting('scan.timeout') || '800');
-  const retries = parseInt(getSetting('scan.retries') || '1');
+  const concurrency = Math.max(1, Math.min(parseInt(getSetting('scan.concurrency') || '5', 10) || 5, 20));
+  const timeout = Math.max(200, Math.min(parseInt(getSetting('scan.timeout') || '800', 10) || 800, 10000));
+  const retries = Math.max(1, Math.min(parseInt(getSetting('scan.retries') || '1', 10) || 1, 5));
   const ports = await scanDevicePorts(d.ip, concurrency, timeout, retries);
   runSql('UPDATE devices SET open_ports = ? WHERE id = ?', [JSON.stringify(ports), id]);
   logActivity(d.ip, 'port_scan', '', `${ports.length} ports open`);
@@ -1938,10 +2122,10 @@ export async function scanDevicePortsById(id) {
 }
 
 // ── Wake-on-LAN Trigger ────────────────────────────────────
-export function wakeDevice(id) {
+export async function wakeDevice(id) {
   const d = queryOne('SELECT mac, ip FROM devices WHERE id = ?', [id]);
   if (!d || !d.mac) return { success: false, error: 'No MAC address' };
-  const sent = sendWoL(d.mac);
+  const sent = await sendWoL(d.mac);
   if (sent) logActivity(d.ip || '', 'wol', '', 'sent');
   return { success: sent };
 }
@@ -1953,16 +2137,16 @@ export function identifyDevice(id, { vendor, deviceType, os, customName, customV
   
   const updates = [];
   const vals = [];
-  
-  if (vendor && vendor !== 'Unknown') {
+
+  const effVendor = customVendor || (vendor && vendor !== 'Unknown' ? vendor : '');
+  if (effVendor) {
     updates.push("custom_vendor = ?");
-    vals.push(vendor);
+    vals.push(effVendor);
   }
-  if (customName) {
+  if (customName !== undefined && customName !== '') {
     updates.push("custom_name = ?");
     vals.push(customName);
   }
-  // 手动指定的设备类型 / 系统 / 厂商应优先于自动识别
   if (deviceType) {
     updates.push("device_type = ?");
     vals.push(deviceType);
@@ -1971,15 +2155,10 @@ export function identifyDevice(id, { vendor, deviceType, os, customName, customV
     updates.push("os_info = ?");
     vals.push(os);
   }
-  if (customVendor) {
-    updates.push("custom_vendor = ?");
-    vals.push(customVendor);
-  }
   if (tags && Array.isArray(tags)) {
     updates.push("tags = ?");
     vals.push(JSON.stringify(tags));
   }
-  // Mark as manually identified
   updates.push("identified_by = 'manual'");
   updates.push(`identified_at = datetime('now','localtime')`);
   
@@ -1993,11 +2172,18 @@ export function identifyDevice(id, { vendor, deviceType, os, customName, customV
 
 
 // ── Statistics ──────────────────────────────────────────────
+function getLocalDatePrefix() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function getStats() {
   const devices = queryAll('SELECT * FROM devices ORDER BY is_online DESC, last_seen DESC');
   const localInfo = getLocalNetworkInfo();
-  const localMac = localInfo.mac;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalDatePrefix();
 
   let total = 0, online = 0, offline = 0, todayNew = 0, unidentified = 0;
   const typeDist = {};
@@ -2062,29 +2248,33 @@ export function getStats() {
 }
 
 
+function formatDeviceRow(d, localInfo) {
+  const lookup = lookupMac(d.mac);
+  const isLocal = d.ip === localInfo.ip;
+  const dt = d.device_type && d.device_type !== 'unknown'
+    ? d.device_type
+    : (isLocal ? 'desktop' : lookup.type);
+  const vend = d.custom_vendor || d.vendor || lookup.vendor || 'Unknown';
+  const osName = d.os_info && d.os_info !== 'Unknown' && d.os_info !== ''
+    ? d.os_info
+    : detectOS(vend, d.hostname, dt);
+  let hwInfo = {};
+  try { hwInfo = typeof d.hw_info === 'string' ? JSON.parse(d.hw_info || '{}') : (d.hw_info || {}); } catch {}
+  return {
+    ...d,
+    is_local: isLocal,
+    hw_info: hwInfo,
+    device_type: dt,
+    vendor: vend,
+    os: osName,
+    display_name: d.custom_name || d.hostname || d.ip,
+  };
+}
+
 export function getDevices() {
   const localInfo = getLocalNetworkInfo();
-  const localMac = localInfo.mac;
   const devices = queryAll('SELECT * FROM devices ORDER BY is_online DESC, last_seen DESC');
-  
-  return devices.map(d => {
-    const lookup = lookupMac(d.mac);
-    const isLocal = d.ip === localInfo.ip;
-    const dt = d.device_type && d.device_type !== 'unknown'
-      ? d.device_type
-      : (isLocal ? 'desktop' : lookup.type);
-    const vend = d.custom_vendor || d.vendor || lookup.vendor || 'Unknown';
-    const osName = d.os_info && d.os_info !== 'Unknown' && d.os_info !== ''
-      ? d.os_info
-      : detectOS(vend, d.hostname, dt);
-    return {
-      ...d,
-      device_type: dt,
-      vendor: vend,
-      os: osName,
-      display_name: d.custom_name || d.hostname || d.ip,
-    };
-  });
+  return devices.map(d => formatDeviceRow(d, localInfo));
 }
 
 export function updateDevice(id, data) {
@@ -2094,7 +2284,6 @@ export function updateDevice(id, data) {
     const vals = fields.map(k => {
       const v = data[k];
       if (typeof v === 'string') {
-        // Sanitize: trim + limit length
         return v.trim().slice(0, 500);
       }
       return JSON.stringify(v);
@@ -2103,15 +2292,7 @@ export function updateDevice(id, data) {
     runSql(`UPDATE devices SET ${fields.map(f => `${f} = ?`).join(', ')} WHERE id = ?`, vals);
   }
   const d = queryOne('SELECT * FROM devices WHERE id = ?', [id]);
-  if (d) {
-    const lookup = lookupMac(d.mac);
-    return {
-      ...d,
-      device_type: lookup.type,
-      vendor: d.custom_vendor || lookup.vendor || 'Unknown',
-      display_name: d.custom_name || d.hostname || d.ip,
-    };
-  }
+  if (d) return formatDeviceRow(d, getLocalNetworkInfo());
   return null;
 }
 
@@ -2120,6 +2301,7 @@ export function deleteDevice(id) {
   if (!dev) return false;
   runSql('DELETE FROM activity_log WHERE device_ip = ?', [dev.ip]);
   try { runSql('DELETE FROM discovered_services WHERE device_id = ?', [id]); } catch {}
+  try { runSql('DELETE FROM monitoring_config WHERE device_id = ?', [id]); } catch {}
   runSql('DELETE FROM devices WHERE id = ?', [id]);
   return true;
 }

@@ -52,6 +52,15 @@ interface Props {
   onRefresh: () => void;
   onDelete: (id: number, ip: string) => void;
   onUpdateNote: (id: number, note: string) => void;
+  search?: string;
+  onSearchChange?: (s: string) => void;
+  typeFilter?: string | null;
+  onTypeFilterChange?: (f: string | null) => void;
+  osFilter?: string | null;
+  onOsFilterChange?: (f: string | null) => void;
+  statusFilter?: 'online' | 'offline' | null;
+  onStatusFilterChange?: (f: 'online' | 'offline' | null) => void;
+  onClearFilters?: () => void;
 }
 
 interface Filters {
@@ -62,7 +71,14 @@ interface Filters {
   statusFilter: 'online' | 'offline' | null;
 }
 
-export default function DeviceList({ devices, loading, scanning, onScan, onRefresh, onDelete, onUpdateNote }: Props) {
+export default function DeviceList({
+  devices, loading, scanning, onScan, onRefresh, onDelete, onUpdateNote,
+  search: extSearch, onSearchChange,
+  typeFilter: extTypeFilter, onTypeFilterChange,
+  osFilter: extOsFilter, onOsFilterChange,
+  statusFilter: extStatusFilter, onStatusFilterChange,
+  onClearFilters,
+}: Props) {
   const { t } = useT();
 
   const ALL_COLUMNS: ColumnDef[] = [
@@ -84,7 +100,25 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
   const [visibleCols, setVisibleCols] = useState<Set<string>>(
     new Set(ALL_COLUMNS.filter(c => c.defaultVisible).map(c => c.key))
   );
-  const [filters, setFilters] = useState<Filters>({ search: '', typeFilter: null, osFilter: null, vendorFilter: null, statusFilter: null });
+  const [localFilters, setLocalFilters] = useState<Filters>({ search: '', typeFilter: null, osFilter: null, vendorFilter: null, statusFilter: null });
+  const filters: Filters = {
+    search: extSearch !== undefined ? extSearch : localFilters.search,
+    typeFilter: extTypeFilter !== undefined ? extTypeFilter : localFilters.typeFilter,
+    osFilter: extOsFilter !== undefined ? extOsFilter : localFilters.osFilter,
+    vendorFilter: localFilters.vendorFilter,
+    statusFilter: extStatusFilter !== undefined ? extStatusFilter : localFilters.statusFilter,
+  };
+  const updateFilters = (patch: Partial<Filters>) => {
+    if ('search' in patch && onSearchChange) onSearchChange(patch.search ?? '');
+    if ('typeFilter' in patch && onTypeFilterChange) onTypeFilterChange(patch.typeFilter ?? null);
+    if ('osFilter' in patch && onOsFilterChange) onOsFilterChange(patch.osFilter ?? null);
+    if ('statusFilter' in patch && onStatusFilterChange) onStatusFilterChange(patch.statusFilter ?? null);
+    setLocalFilters(prev => ({ ...prev, ...patch }));
+  };
+  const resetAllFilters = () => {
+    if (onClearFilters) onClearFilters();
+    setLocalFilters({ search: '', typeFilter: null, osFilter: null, vendorFilter: null, statusFilter: null });
+  };
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor>({ column: 'lastSeen', direction: 'descending' });
   const [selectedKeys, setSelectedKeys] = useState<Selection>(new Set());
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
@@ -124,7 +158,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
     }
     if (filters.typeFilter) result = result.filter(d => d.device_type === filters.typeFilter);
     if (filters.osFilter) {
-      result = result.filter(d => detectOS(d.custom_vendor || d.vendor || '', d.device_type) === filters.osFilter);
+      result = result.filter(d => (d.os || detectOS(d.custom_vendor || d.vendor || '', d.device_type)) === filters.osFilter);
     }
     if (filters.vendorFilter) {
       result = result.filter(d => (d.vendor || '').toLowerCase() === filters.vendorFilter!.toLowerCase());
@@ -134,12 +168,21 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
 
     const { column, direction } = sortDescriptor;
     if (column) {
+      const colKey = column === 'lastSeen' ? 'last_seen' : column === 'firstSeen' ? 'first_seen' : String(column);
       result.sort((a: any, b: any) => {
-        let va = a[column] ?? '';
-        let vb = b[column] ?? '';
-        if (column === 'lastSeen' || column === 'firstSeen') {
-          va = a[column] || ''; vb = b[column] || '';
+        if (colKey === 'ip') {
+          const toNum = (ip: string) => {
+            const parts = String(ip || '').split('.').map(Number);
+            if (parts.length === 4 && parts.every(n => Number.isFinite(n))) {
+              return ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+            }
+            return 0;
+          };
+          const cmp = toNum(a.ip) - toNum(b.ip);
+          return direction === 'descending' ? -cmp : cmp;
         }
+        const va = a[colKey] ?? '';
+        const vb = b[colKey] ?? '';
         const cmp = va < vb ? -1 : va > vb ? 1 : 0;
         return direction === 'descending' ? -cmp : cmp;
       });
@@ -172,13 +215,19 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
     setTimeout(() => setCopiedIp(null), 2000);
   };
 
+  const getSelectedIds = () => {
+    if (selectedKeys === 'all') return processedDevices.map(d => d.id);
+    return [...(selectedKeys as Set<React.Key>)].map(k => Number(k)).filter(Number.isFinite);
+  };
+
   const exportCSV = () => {
-    const selected = selectedKeys === 'all' ? processedDevices : processedDevices.filter(d => (selectedKeys as Set<number>).has(d.id));
+    const selectedIdSet = new Set(getSelectedIds());
+    const selected = selectedIdSet.size > 0 ? processedDevices.filter(d => selectedIdSet.has(d.id)) : [];
     const exportDevices = selected.length > 0 ? selected : processedDevices;
     const headers = ['IP', 'MAC', 'Hostname', 'Vendor', 'Type', 'OS', 'First Seen', 'Last Seen', 'Online', 'Tags', 'Notes'];
     const rows = exportDevices.map(d => [
       d.ip, d.mac, d.hostname || '', d.vendor || '', d.device_type || '',
-      detectOS(d.custom_vendor || d.vendor || '', d.device_type),
+      d.os || detectOS(d.custom_vendor || d.vendor || '', d.device_type),
       d.first_seen || '', d.last_seen || '', d.is_online ? 'Yes' : 'No',
       parseTags(d.tags).join(';'), d.notes || '',
     ]);
@@ -198,10 +247,10 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
   };
 
   const batchDelete = () => {
-    const ids = selectedKeys === 'all' ? processedDevices.map(d => d.id) : [...(selectedKeys as Set<number>)];
+    const ids = getSelectedIds();
     if (ids.length === 0) return;
     if (confirm(`确定删除 ${ids.length} 台设备？`)) {
-          Promise.all(ids.map(id => apiDeleteDevice(id)))
+      Promise.all(ids.map(id => apiDeleteDevice(id)))
         .then(() => {
           toast.success(`已删除 ${ids.length} 台设备`);
           setSelectedKeys(new Set());
@@ -213,19 +262,25 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
 
   const batchTag = async () => {
     const tag = prompt('输入要添加的标签：');
-    if (!tag) return;
-    const ids = selectedKeys === 'all' ? processedDevices.map(d => d.id) : [...(selectedKeys as Set<number>)];
+    if (!tag?.trim()) return;
+    const cleanTag = tag.trim();
+    const ids = getSelectedIds();
+    let updated = 0;
     for (const id of ids) {
       const device = devices.find(d => d.id === id);
       if (!device) continue;
       const tags = parseTags(device.tags);
-      if (!tags.includes(tag)) tags.push(tag);
+      if (!tags.includes(cleanTag)) tags.push(cleanTag);
       try {
         await updateDevice(id, { tags: JSON.stringify(tags) } as any);
+        updated++;
       } catch { }
     }
     setSelectedKeys(new Set());
-    toast.success(`已为 ${ids.length} 台设备添加标签「${tag}」`);
+    if (updated > 0) {
+      toast.success(`已为 ${updated} 台设备添加标签「${cleanTag}」`);
+      onRefresh();
+    }
   };
 
   const selectedCount = selectedKeys === 'all' ? processedDevices.length : (selectedKeys as Set<any>).size;
@@ -241,9 +296,9 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
             <Input
               placeholder="搜索 IP、MAC、主机名、备注、标签..."
               value={filters.search}
-              onChange={e => setFilters(f => ({ ...f, search: e.target.value }))}
+              onChange={e => updateFilters({ search: e.target.value })}
               startContent={<Search className="text-primary-400" size={16} />}
-              endContent={hasFilters ? <X className="text-gray-400 cursor-pointer" size={14} onClick={() => setFilters({ search: '', typeFilter: null, osFilter: null, vendorFilter: null, statusFilter: null })} /> : null}
+              endContent={hasFilters ? <X className="text-gray-400 cursor-pointer" size={14} onClick={resetAllFilters} /> : null}
               className="w-full" variant="bordered" radius="lg" size="sm"
             />
           </div>
@@ -289,7 +344,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
           {(['online', 'offline'] as const).map(s => (
             <Chip key={s} size="sm" variant={filters.statusFilter === s ? 'solid' : 'flat'}
               color={filters.statusFilter === s ? (s === 'online' ? 'success' : 'default') : 'default'}
-              className="cursor-pointer" onClick={() => setFilters(f => ({ ...f, statusFilter: f.statusFilter === s ? null : s }))}
+              className="cursor-pointer" onClick={() => updateFilters({ statusFilter: filters.statusFilter === s ? null : s })}
             >
               {s === 'online' ? t('online') : t('offline')}
             </Chip>
@@ -298,7 +353,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
           {Object.entries(OS_LABELS).map(([key, label]) => (
             <Chip key={key} size="sm" variant={filters.osFilter === key ? 'solid' : 'flat'}
               className="cursor-pointer" style={filters.osFilter === key ? { backgroundColor: OS_COLORS[key], color: '#fff' } : {}}
-              onClick={() => setFilters(f => ({ ...f, osFilter: f.osFilter === key ? null : key }))}
+              onClick={() => updateFilters({ osFilter: filters.osFilter === key ? null : key })}
             >
               {label}
             </Chip>
@@ -307,14 +362,14 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
           {['desktop', 'phone', 'router', 'server', 'nas', 'virtual', 'unknown'].map(t => (
             <Chip key={t} size="sm" variant={filters.typeFilter === t ? 'solid' : 'flat'}
               color={filters.typeFilter === t ? 'primary' : 'default'}
-              className="cursor-pointer" onClick={() => setFilters(f => ({ ...f, typeFilter: f.typeFilter === t ? null : t }))}
+              className="cursor-pointer" onClick={() => updateFilters({ typeFilter: filters.typeFilter === t ? null : t })}
             >
               {TYPE_LABELS[t] || t}
             </Chip>
           ))}
           {hasFilters && (
             <Chip size="sm" variant="flat" color="danger" className="cursor-pointer"
-              onClick={() => setFilters({ search: '', typeFilter: null, osFilter: null, vendorFilter: null, statusFilter: null })}
+              onClick={resetAllFilters}
             >{t('dashboard.filtered')?.split('·')[1]?.trim() || 'Clear'}</Chip>
           )}
         </div>
@@ -377,7 +432,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
                   const cells: Record<string, React.ReactNode> = {
                     status: <Tooltip content={device.is_online ? t('online') : t('offline')}><span className={`status-dot ${device.is_online ? 'online' : 'offline'} inline-block`} /></Tooltip>,
                     icon: <div className="flex items-center gap-1.5"><VendorLogo vendor={device.custom_vendor || device.vendor || ''} size={18} /><div className={`w-7 h-7 rounded-lg flex items-center justify-center ${isUnknown ? 'bg-gray-100 dark:bg-gray-800' : 'bg-primary-100 dark:bg-primary-800'}`}>{(() => { const it = resolveDeviceIconType(device); return it === 'unknown' ? <span className="text-gray-400 text-sm font-bold">?</span> : (TYPE_ICONS[it] || <CircleHelp size={14} className="text-primary-600" />); })()}</div></div>,
-                    ip: <button onClick={() => copyIp(device.ip)} className="font-mono text-xs hover:text-primary-600 flex items-center gap-1 group cursor-pointer">{device.ip}{copiedIp === device.ip ? <Check size={12} className="text-green-500" /> : <Copy size={12} className="opacity-0 group-hover:opacity-100 text-gray-400" />}</button>,
+                    ip: <button onClick={(e) => { e.stopPropagation(); copyIp(device.ip); }} className="font-mono text-xs hover:text-primary-600 flex items-center gap-1 group cursor-pointer">{device.ip}{copiedIp === device.ip ? <Check size={12} className="text-green-500" /> : <Copy size={12} className="opacity-0 group-hover:opacity-100 text-gray-400" />}</button>,
                     mac: <Tooltip content={device.vendor && device.vendor !== 'Unknown' ? `${device.vendor} (${device.mac})` : (device.mac || '无')} delay={300}><span className="font-mono text-xs text-gray-500 cursor-help">{device.mac || '-'}{device.hw_info?.mac_randomized ? <Chip size="sm" variant="flat" color="warning" className="h-4 text-[9px] ml-1 px-1">随机</Chip> : null}</span></Tooltip>,
                     hostname: <span><span className="font-medium text-xs">{device.display_name || device.hostname || '-'}</span>{device.is_local && <Chip size="sm" variant="flat" color="primary" className="ml-1 text-[10px] h-4">本机</Chip>}{isUnknown && <Chip size="sm" variant="solid" color="warning" className="ml-1 text-[10px] h-4">待识别</Chip>}</span>,
                     type: <span className="flex items-center gap-1"><Chip size="sm" variant="flat" className="text-[11px] h-5">{TYPE_LABELS[device.device_type] || device.device_type}</Chip><SourceBadge source={device.source || 'ARP'} /></span>,
@@ -432,7 +487,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
                                 {device.is_local && <Chip size="sm" variant="flat" color="primary" className="ml-1 text-[10px] h-4">本机</Chip>}
                                 {isUnknown && <Chip size="sm" variant="solid" color="warning" className="ml-1 text-[10px] h-4">待识别</Chip>}
                               </p>
-                              <button onClick={() => copyIp(device.ip)} className="text-xs text-gray-400 font-mono hover:text-primary-600 flex items-center gap-1 cursor-pointer">
+                              <button onClick={(e) => { e.stopPropagation(); copyIp(device.ip); }} className="text-xs text-gray-400 font-mono hover:text-primary-600 flex items-center gap-1 cursor-pointer">
                                 {device.ip}
                                 {copiedIp === device.ip && <Check size={10} className="text-green-500" />}
                               </button>
@@ -488,6 +543,7 @@ export default function DeviceList({ devices, loading, scanning, onScan, onRefre
         deviceId={detailDevice?.id || null}
         isOpen={detailOpen}
         onClose={() => { setDetailOpen(false); setDetailDevice(null); }}
+        onChanged={onRefresh}
       />
     </>
   );

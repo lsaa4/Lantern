@@ -21,141 +21,168 @@ type Signal struct {
 }
 
 var vendorTypeMap = map[string]string{
-	"apple":     "desktop",
-	"microsoft": "desktop",
-	"intel":     "desktop",
-	"dell":      "desktop",
-	"hp":        "desktop",
-	"lenovo":    "desktop",
-	"acer":      "desktop",
-	"msi":       "desktop",
-	"gigabyte":  "desktop",
-	"asus":      "desktop",
-	"razer":     "desktop",
-	"amd":       "desktop",
-	"nvidia":    "desktop",
-	"vmware":    "virtual",
-	"virtual":   "virtual",
-	"qemu":      "virtual",
-	"xiaomi":    "phone",
-	"samsung":   "phone",
-	"huawei":    "phone",
-	"oppo":      "phone",
-	"vivo":      "phone",
-	"oneplus":   "phone",
-	"realme":    "phone",
-	"motorola":  "phone",
-	"google":    "phone",
-	"meizu":     "phone",
-	"nothing":   "phone",
-	"tp-link":   "router",
-	"tplink":    "router",
-	"d-link":    "router",
-	"netgear":   "router",
-	"ubiquiti":  "router",
-	"cisco":     "router",
-	"h3c":       "router",
-	"mikrotik":  "router",
-	"fortinet":  "router",
-	"zte":       "router",
-	"ruijie":    "router",
-	"tenda":     "router",
-	"mercusys":  "router",
-	"aruba":     "router",
-	"juniper":   "router",
-	"synology":  "nas",
-	"qnap":      "nas",
+	"apple":      "desktop",
+	"microsof":   "desktop",
+	"microsoft":  "desktop",
+	"intel":      "desktop",
+	"dell":       "desktop",
+	"hewlett":    "desktop",
+	"hp":         "desktop",
+	"lenovo":     "desktop",
+	"acer":       "desktop",
+	"msi":        "desktop",
+	"giga-byt":   "desktop",
+	"gigabyte":   "desktop",
+	"asus":       "desktop",
+	"razer":      "desktop",
+	"amd":        "desktop",
+	"nvidia":     "desktop",
+	"vmware":     "virtual",
+	"virtual":    "virtual",
+	"qemu":       "virtual",
+	"xiaomi":     "phone",
+	"samsung":    "phone",
+	"huawei":     "phone",
+	"oppo":       "phone",
+	"vivo":       "phone",
+	"oneplus":    "phone",
+	"realme":     "phone",
+	"motorola":   "phone",
+	"google":     "phone",
+	"meizu":      "phone",
+	"nothing":    "phone",
+	"tp-link":    "router",
+	"tplink":     "router",
+	"d-link":     "router",
+	"netgear":    "router",
+	"ubiquiti":   "router",
+	"cisco":      "router",
+	"h3c":        "router",
+	"mikrotik":   "router",
+	"fortinet":   "router",
+	"zte":        "router",
+	"ruijie":     "router",
+	"tenda":      "router",
+	"mercusys":   "router",
+	"aruba":      "router",
+	"juniper":    "router",
+	"synology":   "nas",
+	"qnap":       "nas",
+	"terramas":   "nas",
 	"terramaster": "nas",
-	"asustor":   "nas",
-	"wd":        "nas",
-	"raspberry": "server",
-	"esp32":     "iot",
-	"esp8266":   "iot",
-	"tuya":      "iot",
-	"shelly":    "iot",
-	"sonoff":    "iot",
-	"hikvision": "camera",
-	"dahua":     "camera",
-	"reolink":   "camera",
-	"ring":      "camera",
-	"brother":   "printer",
-	"canon":     "printer",
-	"epson":     "printer",
-	"xerox":     "printer",
-	"sonos":     "smart",
-	"roku":      "smart",
+	"asustor":    "nas",
+	"westernd":   "nas",
+	"wd":         "nas",
+	"raspberr":   "server",
+	"raspberry":  "server",
+	"esp32":      "iot",
+	"esp8266":    "iot",
+	"espressi":   "iot",
+	"tuya":       "iot",
+	"shelly":     "iot",
+	"sonoff":     "iot",
+	"hikvisio":   "camera",
+	"hikvision":  "camera",
+	"dahua":      "camera",
+	"reolink":    "camera",
+	"ring":       "camera",
+	"brother":    "printer",
+	"canon":      "printer",
+	"epson":      "printer",
+	"xerox":      "printer",
+	"sonos":      "smart",
+	"roku":       "smart",
+	"chromeca":   "smart",
 	"chromecast": "smart",
-	"amazon":    "smart",
-	"lg":        "tv",
-	"sony":      "tv",
-	"philips":   "tv",
-	"sharp":     "tv",
-	"hisense":   "tv",
-	"tcl":       "tv",
-	"skyworth":  "tv",
-	"konka":     "tv",
-	"changhong": "tv",
-	"panasonic": "tv",
-	"vizio":     "tv",
+	"amazon":     "smart",
+	"lg":         "tv",
+	"sony":       "tv",
+	"philips":    "tv",
+	"sharp":      "tv",
+	"hisense":    "tv",
+	"tcl":        "tv",
+	"skyworth":   "tv",
+	"konka":      "tv",
+	"changhon":   "tv",
+	"changhong":  "tv",
+	"panasoni":   "tv",
+	"panasonic":  "tv",
+	"vizio":      "tv",
+	"playstat":   "gaming",
 	"playstation": "gaming",
-	"nintendo":  "gaming",
-	"xbox":      "gaming",
-	"aqara":     "iot",
-	"yeelight":  "iot",
-	"roborock":  "iot",
-	"logitech":  "iot",
-	"arlo":      "camera",
-	"wyze":      "camera",
+	"nintendo":   "gaming",
+	"xbox":       "gaming",
+	"aqara":      "iot",
+	"yeelight":   "iot",
+	"roborock":   "iot",
+	"logitech":   "iot",
+	"arlo":       "camera",
+	"wyze":       "camera",
 }
 
 var vendorOSMap = map[string]string{
-	"apple":      "macOS",
-	"microsoft":  "Windows",
-	"intel":      "Windows",
-	"dell":       "Windows",
-	"hp":         "Windows",
-	"lenovo":     "Windows",
-	"acer":       "Windows",
-	"msi":        "Windows",
-	"razer":      "Windows",
-	"gigabyte":   "Windows",
-	"amd":        "Windows",
-	"nvidia":     "Windows",
-	"xiaomi":     "Android",
-	"samsung":    "Android",
-	"huawei":     "Android",
-	"oppo":       "Android",
-	"vivo":       "Android",
-	"oneplus":    "Android",
-	"realme":     "Android",
-	"motorola":   "Android",
-	"google":     "Android",
-	"meizu":      "Android",
-	"nothing":    "Android",
-	"vmware":     "Virtual",
-	"virtual":    "Virtual",
-	"qemu":       "Virtual",
-	"synology":   "Linux",
-	"qnap":       "Linux",
-	"raspberry":  "Linux",
-	"tp-link":    "Embedded",
-	"d-link":     "Embedded",
-	"netgear":    "Embedded",
-	"cisco":      "Embedded",
-	"ubiquiti":   "Embedded",
-	"mikrotik":   "Embedded",
-	"fortinet":   "Embedded",
-	"hikvision":  "Embedded",
-	"dahua":      "Embedded",
-	"reolink":    "Embedded",
-	"brother":    "Embedded",
-	"canon":      "Embedded",
-	"epson":      "Embedded",
-	"xerox":      "Embedded",
-	"esp32":      "Embedded",
-	"esp8266":    "Embedded",
-	"tuya":       "Embedded",
-	"shelly":     "Embedded",
+	"apple":     "macOS",
+	"microsof":  "Windows",
+	"microsoft": "Windows",
+	"intel":     "Windows",
+	"dell":      "Windows",
+	"hewlett":   "Windows",
+	"hp":        "Windows",
+	"lenovo":    "Windows",
+	"acer":      "Windows",
+	"msi":       "Windows",
+	"razer":     "Windows",
+	"giga-byt":  "Windows",
+	"gigabyte":  "Windows",
+	"amd":       "Windows",
+	"nvidia":    "Windows",
+	"xiaomi":    "Android",
+	"samsung":   "Android",
+	"huawei":    "Android",
+	"oppo":      "Android",
+	"vivo":      "Android",
+	"oneplus":   "Android",
+	"realme":    "Android",
+	"motorola":  "Android",
+	"google":    "Android",
+	"meizu":     "Android",
+	"nothing":   "Android",
+	"vmware":    "Virtual",
+	"virtual":   "Virtual",
+	"qemu":      "Virtual",
+	"synology":  "Linux",
+	"qnap":      "Linux",
+	"raspberr":  "Linux",
+	"raspberry": "Linux",
+	"tp-link":   "Embedded",
+	"d-link":    "Embedded",
+	"netgear":   "Embedded",
+	"cisco":     "Embedded",
+	"ubiquiti":  "Embedded",
+	"mikrotik":  "Embedded",
+	"fortinet":  "Embedded",
+	"hikvisio":  "Embedded",
+	"hikvision": "Embedded",
+	"dahua":     "Embedded",
+	"reolink":   "Embedded",
+	"brother":   "Embedded",
+	"canon":     "Embedded",
+	"epson":     "Embedded",
+	"xerox":     "Embedded",
+	"esp32":     "Embedded",
+	"esp8266":   "Embedded",
+	"espressi":  "Embedded",
+	"tuya":      "Embedded",
+	"shelly":    "Embedded",
+}
+
+// Short keys (<=4 chars) must match as prefix to prevent substring false positives
+// (e.g. "Algorith" matching "lg", "SpringTi" matching "ring", "ArlottoC" matching "arlo").
+func matchVendorKey(vendorLower, key string) bool {
+	if len(key) <= 4 {
+		return strings.HasPrefix(vendorLower, key)
+	}
+	return strings.Contains(vendorLower, key)
 }
 
 func Fuse(signal Signal) (deviceType, os string, confidence float64, sources []string) {
@@ -168,17 +195,17 @@ func Fuse(signal Signal) (deviceType, os string, confidence float64, sources []s
 	// Substring matching: OUI vendor names from IEEE are truncated to 8 chars
 	// (e.g. "SamsungE", "Hewlett-", "HuaweiTe"), so exact map lookup fails.
 	// Iterate keys sorted by length descending so more specific keys match first.
-	if !signal.IsRandomMAC {
+	if !signal.IsRandomMAC || (vendorLower != "" && vendorLower != "unknown") {
 		vendorTypeKeys := sortedKeys(vendorTypeMap)
 		for _, key := range vendorTypeKeys {
-			if strings.Contains(vendorLower, key) {
+			if matchVendorKey(vendorLower, key) {
 				dtVotes[vendorTypeMap[key]] += 0.4
 				break
 			}
 		}
 		vendorOSKeys := sortedKeys(vendorOSMap)
 		for _, key := range vendorOSKeys {
-			if strings.Contains(vendorLower, key) {
+			if matchVendorKey(vendorLower, key) {
 				osVotes[vendorOSMap[key]] += 0.35
 				break
 			}
@@ -251,10 +278,15 @@ func Fuse(signal Signal) (deviceType, os string, confidence float64, sources []s
 			dtVotes["router"] += 0.5
 			osVotes["Embedded"] += 0.3
 			osVotes["Linux"] += 0.2
+		case "router":
+			dtVotes["router"] += 0.5
+			osVotes["Embedded"] += 0.2
 		case "printer":
 			dtVotes["printer"] += 0.5
+			osVotes["Embedded"] += 0.2
 		case "camera":
 			dtVotes["camera"] += 0.5
+			osVotes["Embedded"] += 0.2
 		case "synology":
 			dtVotes["nas"] += 0.5
 			osVotes["Linux"] += 0.3
@@ -280,28 +312,39 @@ func Fuse(signal Signal) (deviceType, os string, confidence float64, sources []s
 
 	if signal.SNMPDescr != "" {
 		sd := strings.ToLower(signal.SNMPDescr)
-		if strings.Contains(sd, "linux") {
-			osVotes["Linux"] += 0.3
+		// Check specific embedded/NAS/router strings BEFORE generic "linux"
+		if strings.Contains(sd, "routeros") || strings.Contains(sd, "mikrotik") {
+			osVotes["Embedded"] += 0.35
+			dtVotes["router"] += 0.4
+		} else if strings.Contains(sd, "openwrt") {
+			osVotes["Embedded"] += 0.35
+			dtVotes["router"] += 0.4
+		} else if strings.Contains(sd, "synology") || strings.Contains(sd, "dsm") {
+			osVotes["Linux"] += 0.35
+			dtVotes["nas"] += 0.4
+		} else if strings.Contains(sd, "qnap") {
+			osVotes["Linux"] += 0.35
+			dtVotes["nas"] += 0.4
 		} else if strings.Contains(sd, "windows") {
 			osVotes["Windows"] += 0.3
-		} else if strings.Contains(sd, "routeros") || strings.Contains(sd, "mikrotik") {
-			osVotes["Embedded"] += 0.3
-			dtVotes["router"] += 0.3
-		} else if strings.Contains(sd, "openwrt") {
-			osVotes["Embedded"] += 0.3
-			dtVotes["router"] += 0.3
-		} else if strings.Contains(sd, "synology") || strings.Contains(sd, "dsm") {
+		} else if strings.Contains(sd, "linux") {
 			osVotes["Linux"] += 0.3
-			dtVotes["nas"] += 0.3
 		}
 	}
 
-	if strings.Contains(hostnameLower, "android") || strings.Contains(hostnameLower, "phone") {
-		osVotes["Android"] += 0.2
-		dtVotes["phone"] += 0.2
+	if strings.Contains(hostnameLower, "iphone") {
+		osVotes["iOS"] += 0.5
+		dtVotes["phone"] += 0.5
+	} else if strings.Contains(hostnameLower, "ipad") {
+		osVotes["iOS"] += 0.5
+		dtVotes["tablet"] += 0.5
+	} else if strings.Contains(hostnameLower, "android") || strings.Contains(hostnameLower, "phone") {
+		osVotes["Android"] += 0.25
+		dtVotes["phone"] += 0.25
 	}
-	if strings.Contains(hostnameLower, "mac") || strings.Contains(hostnameLower, "iphone") || strings.Contains(hostnameLower, "ipad") {
-		osVotes["macOS"] += 0.2
+	if strings.Contains(hostnameLower, "macbook") || strings.Contains(hostnameLower, "imac") || strings.HasPrefix(hostnameLower, "mac-") || strings.HasSuffix(hostnameLower, "-mac") {
+		osVotes["macOS"] += 0.25
+		dtVotes["desktop"] += 0.2
 	}
 	if strings.Contains(hostnameLower, "windows") || strings.Contains(hostnameLower, "desktop") || strings.Contains(hostnameLower, "-pc") || strings.Contains(hostnameLower, "pc-") {
 		osVotes["Windows"] += 0.2

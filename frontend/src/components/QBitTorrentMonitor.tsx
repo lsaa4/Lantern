@@ -50,8 +50,8 @@ function formatEta(eta: number): string {
 function mapQbStatus(state: string): TorrentItem['status'] {
   switch (state) {
     case 'pausedDL': case 'pausedUP': return 'paused';
-    case 'uploading': case 'forcedUP': return 'seeding';
-    case 'stalledDL': case 'stalledUP': case 'downloading': case 'forcedDL': case 'metaDL': case 'forcedMetaDL': return 'downloading';
+    case 'uploading': case 'forcedUP': case 'stalledUP': return 'seeding';
+    case 'stalledDL': case 'downloading': case 'forcedDL': case 'metaDL': case 'forcedMetaDL': return 'downloading';
     case 'queuedDL': case 'queuedUP': case 'checkingDL': case 'checkingUP': case 'checkingResumeData': return 'queued';
     default: return 'paused';
   }
@@ -98,6 +98,7 @@ export default function QBitTorrentMonitor({ service }: Props) {
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState('');
 
   const [torrents, setTorrents] = useState<TorrentItem[]>([]);
   const [dlSpeed, setDlSpeed] = useState('--');
@@ -162,6 +163,7 @@ export default function QBitTorrentMonitor({ service }: Props) {
 
   const handleLogin = async () => {
     setLoginLoading(true);
+    setLoginError('');
     try {
       const { data } = await api.post(`/services/${service.id}/qb-login`, {
         username: loginUser,
@@ -172,11 +174,12 @@ export default function QBitTorrentMonitor({ service }: Props) {
         setShowLogin(false);
         setLoginUser('');
         setLoginPass('');
+        setLoginError('');
       } else {
-        setConnectionError(data?.error || '\u767b\u5f55\u5931\u8d25');
+        setLoginError(data?.error || '\u767b\u5f55\u5931\u8d25');
       }
     } catch (e: any) {
-      setConnectionError(e?.response?.data?.error || '\u767b\u5f55\u5931\u8d25');
+      setLoginError(e?.response?.data?.error || '\u767b\u5f55\u5931\u8d25');
     } finally {
       setLoginLoading(false);
     }
@@ -293,17 +296,18 @@ export default function QBitTorrentMonitor({ service }: Props) {
             <p className="text-base font-semibold text-primary-900 dark:text-white">qBittorrent 需要登录</p>
           </div>
         </CardHeader>
-        <CardBody className="pt-4">
+        <CardBody className="pt-4 space-y-2">
           <div className="flex gap-2">
-            <Input size="md" placeholder="用户名" value={loginUser} onChange={e => setLoginUser(e.target.value)}
+            <Input size="md" placeholder="用户名" value={loginUser} onChange={e => { setLoginUser(e.target.value); setLoginError(''); }}
               className="w-36" />
-            <Input size="md" type="password" placeholder="密码" value={loginPass} onChange={e => setLoginPass(e.target.value)}
+            <Input size="md" type="password" placeholder="密码" value={loginPass} onChange={e => { setLoginPass(e.target.value); setLoginError(''); }}
               onKeyDown={e => { if (e.key === 'Enter') handleLogin(); }}
               className="w-36" />
             <Button size="md" color="primary" isDisabled={loginLoading} onPress={handleLogin}>
               {loginLoading ? <Spinner size="sm" color="white" /> : '登录'}
             </Button>
           </div>
+          {loginError && <p className="text-xs text-danger">{loginError}</p>}
         </CardBody>
       </Card>
     );

@@ -7,7 +7,7 @@ export function hslToHex({ h, s, l }: HSL): string {
     const c = l / 100 - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
     return Math.round(255 * c).toString(16).padStart(2, '0');
   };
-  return `#${f(9)}${f(3)}${f(0)}`;
+  return `#${f(0)}${f(8)}${f(4)}`;
 }
 
 export function hexToHsl(hex: string): HSL {
@@ -73,8 +73,8 @@ function satForScale(s: number, key: ScaleKey): number {
   if (key <= 100) return Math.max(s - 25, 30);
   if (key <= 200) return Math.max(s - 15, 40);
   if (key <= 300) return Math.max(s - 8, 50);
-  if (key >= 800) return Math.max(s - 15, 30);
   if (key >= 900) return Math.max(s - 25, 20);
+  if (key >= 800) return Math.max(s - 15, 30);
   return s;
 }
 

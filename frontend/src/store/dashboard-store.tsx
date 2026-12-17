@@ -49,9 +49,17 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   const [statusFilter, setStatusFilter] = useState<'online' | 'offline' | null>(null);
 
   const startedRef = useRef(false);
+  const mountedRef = useRef(true);
   const intervalsRef = useRef<ReturnType<typeof setInterval>[]>([]);
 
-  useEffect(() => () => { intervalsRef.current.forEach(clearInterval); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      intervalsRef.current.forEach(clearInterval);
+      intervalsRef.current = [];
+    };
+  }, []);
 
   const setSelectedTab = useCallback((tab: string) => {
     setSelectedTabState(tab);
@@ -89,9 +97,10 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       let intervalMs = 30000;
       try {
         const { data } = await api.get('/settings');
-        const intervalSec = parseInt(data['ui.refresh_interval'] || '30');
-        intervalMs = Math.max(5000, intervalSec * 1000);
+        const intervalSec = parseInt(data['ui.refresh_interval'] || '30', 10);
+        intervalMs = Number.isFinite(intervalSec) ? Math.max(5000, intervalSec * 1000) : 30000;
       } catch {}
+      if (!mountedRef.current) return;
       const id = setInterval(() => {
         if (document.hidden) return;
         load();

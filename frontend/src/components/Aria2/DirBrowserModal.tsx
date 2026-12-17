@@ -5,7 +5,7 @@ import { Spinner } from '@heroui/spinner';
 import { Tooltip } from '@heroui/tooltip';
 import toast from 'react-hot-toast';
 import { Folder, ChevronRight, HardDrive, ArrowUp, Check, RefreshCw } from 'lucide-react';
-import { api } from '../../store/api';
+import { storageApi } from '../../store/api';
 
 interface DirEntry {
   name: string;
@@ -28,11 +28,16 @@ export default function DirBrowserModal({ isOpen, onClose, onPick }: Props) {
   const load = useCallback(async (p: string) => {
     setLoading(true);
     try {
-      const { data } = await api.get('/aria2/browse-dir', { params: { path: p } });
+      const { data } = await storageApi.get('/aria2/browse-dir', { params: { path: p } });
       setCurrentPath(data.path || '');
       setEntries(data.entries || []);
     } catch (e: any) {
-      toast.error(e?.response?.data?.error || '无法读取目录');
+      const status = e?.response?.status;
+      if (status === 401 || status === 403) {
+        toast.error('请先在「本地设备」中验证存储密钥后再浏览本机目录');
+      } else {
+        toast.error(e?.response?.data?.error || '无法读取目录');
+      }
       setEntries([]);
     } finally {
       setLoading(false);

@@ -1,0 +1,22 @@
+services:
+  lantern:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lantern:latest
+    container_name: lantern
+    restart: unless-stopped
+    # Linux 宿主机推荐使用 host 网络模式，以支持局域网 ARP / mDNS / SSDP 设备发现
+    network_mode: host
+    # 如果在 macOS / Windows Docker Desktop 运行，请注释上面 network_mode: host，取消下面 ports 注释：
+    # ports:
+    #   - "5173:5173"
+    environment:
+      - PORT=5173
+      - TZ=Asia/Shanghai
+    volumes:
+      # 持久化数据库、密钥、日志与配置
+      - ./data:/app/backend/data
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN

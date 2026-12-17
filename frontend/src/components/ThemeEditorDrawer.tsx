@@ -136,7 +136,8 @@ export default function ThemeEditorDrawer({ open, onClose, lang }: ThemeEditorDr
         dark: { ...defaultTokens.dark, ...saved.dark },
       };
       cacheTokens(merged);
-      originalRef.current = { theme: editingTheme, tokens: merged };
+      applyTokens(appTheme, merged[appTheme]);
+      originalRef.current = { theme: appTheme, tokens: merged };
       toast.success(lang === 'zh' ? '主题已保存' : 'Theme saved');
       onClose();
     } catch {
@@ -158,6 +159,7 @@ export default function ThemeEditorDrawer({ open, onClose, lang }: ThemeEditorDr
     try {
       await api.put('/settings', { 'ui.theme.tokens': {} });
       cacheTokens(defaultTokens);
+      applyTokens(appTheme, defaultTokens[appTheme]);
       originalRef.current = { theme: appTheme, tokens: defaultTokens };
       setAnchors({ light: extractAnchors(defaultTokens.light), dark: extractAnchors(defaultTokens.dark) });
       setOverrides({ light: emptyOverrides(), dark: emptyOverrides() });
@@ -187,7 +189,6 @@ export default function ThemeEditorDrawer({ open, onClose, lang }: ThemeEditorDr
         exit={{ opacity: 0, transition: { duration: 0.15 } }}
         transition={{ type: 'spring', damping: 30, stiffness: 300 }}
         className="fixed top-0 bottom-0 right-0 z-50 w-full sm:w-[440px] bg-white dark:bg-content1 border-l border-primary-200/30 dark:border-content2 shadow-2xl flex flex-col"
-        style={{ left: `${sidebarWidth}px` }}
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-primary-200/20 dark:border-content2 shrink-0">
           <div className="flex items-center gap-2">

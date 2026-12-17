@@ -19,10 +19,12 @@ var CommonPorts = []PortDef{
 	{135, "RPC"},
 	{139, "NetBIOS"},
 	{143, "IMAP"},
+	{389, "LDAP"},
 	{443, "HTTPS"},
 	{445, "SMB"},
 	{548, "AFP"},
 	{554, "RTSP"},
+	{631, "IPP"},
 	{993, "IMAPS"},
 	{995, "POP3S"},
 	{1723, "PPTP"},
@@ -37,8 +39,9 @@ var CommonPorts = []PortDef{
 	{5672, "AMQP"},
 	{5900, "VNC"},
 	{6379, "Redis"},
-	{6881, "Aria2"},
-	{7080, "LDAP"},
+	{6800, "Aria2-RPC"},
+	{6881, "BitTorrent"},
+	{7080, "HTTP-Alt3"},
 	{7878, "Radarr"},
 	{8080, "HTTP-Alt"},
 	{8443, "HTTPS-Alt"},
@@ -59,7 +62,8 @@ var CommonPorts = []PortDef{
 }
 
 var bannerPorts = map[int]bool{21: true, 22: true, 25: true, 110: true, 143: true}
-var httpPorts = map[int]bool{80: true, 443: true, 8080: true, 8443: true}
+// Only send plaintext HTTP HEAD on non-TLS ports; sending plaintext to 443/8443 hangs until timeout.
+var httpPorts = map[int]bool{80: true, 8080: true, 8888: true}
 
 type PortDef struct {
 	Port    int

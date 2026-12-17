@@ -289,6 +289,15 @@ export default function Dashboard() {
           onRefresh={load}
           onDelete={handleDelete}
           onUpdateNote={handleSaveNote}
+          search={search}
+          onSearchChange={setSearch}
+          typeFilter={typeFilter}
+          onTypeFilterChange={setTypeFilter}
+          osFilter={osFilter}
+          onOsFilterChange={setOsFilter}
+          statusFilter={statusFilter}
+          onStatusFilterChange={setStatusFilter}
+          onClearFilters={clearFilters}
         />
       )}
 

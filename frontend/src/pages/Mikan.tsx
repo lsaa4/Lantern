@@ -147,7 +147,7 @@ function TorrentRow({ item, downloading, onDownload }: {
   const isDown = downloading === fname;
 
   // Extract episode number from title
-  const epMatch = item.title.match(/[\[【\s](\d{1,3})(?:v\d+)?[\]\]\s]/);
+  const epMatch = item.title.match(/[\[【\s](\d{1,3})(?:v\d+)?[\]】\s]/);
   const epNum = epMatch ? epMatch[1] : null;
 
   return (
@@ -250,8 +250,8 @@ function AnimeCard({ anime, index }: { anime: MikanAnime; index: number }) {
                         <span className="text-[10px] text-gray-400">{items.length} 集</span>
                       </div>
                       <div className="divide-y divide-gray-100 dark:divide-gray-800 border border-gray-100 dark:border-gray-800 rounded-xl overflow-hidden bg-white dark:bg-gray-900/30">
-                        {items
-                          .sort((a, b) => b.pubDate.localeCompare(a.pubDate))
+                        {[...items]
+                          .sort((a, b) => (b.pubDate || '').localeCompare(a.pubDate || ''))
                           .map((item) => (
                             <TorrentRow key={item.torrentUrl} item={item} downloading={downloading} onDownload={handleDownload} />
                           ))}
@@ -388,7 +388,7 @@ function MikanInner() {
                 <Spinner size="lg" color="primary" />
                 <p className="text-sm text-gray-400">正在获取番剧数据...</p>
               </div>
-            ) : rssError ? (
+            ) : rssError && rssAnimes.length === 0 ? (
               <div className="text-center py-20">
                 <div className="w-16 h-16 rounded-full bg-danger-50 dark:bg-danger-900/20 flex items-center justify-center mx-auto mb-4">
                   <AlertCircle size={28} className="text-danger-400" />
@@ -405,6 +405,12 @@ function MikanInner() {
               </div>
             ) : (
               <motion.div className="space-y-3 pb-8" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+                {rssError && (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs text-amber-700 dark:text-amber-300">
+                    <AlertCircle size={14} className="flex-shrink-0" />
+                    <span className="truncate">{rssError}</span>
+                  </div>
+                )}
                 {rssAnimes.map((anime, i) => (
                   <AnimeCard key={anime.title + '-' + (anime.items[0]?.torrentUrl || '')} anime={anime} index={i} />
                 ))}

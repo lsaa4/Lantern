@@ -36,6 +36,11 @@ export async function testConnection(id: number): Promise<{ reachable: boolean; 
   return data;
 }
 
+export async function testUnsavedConnection(body: { host: string; port: number; protocol?: string; secret?: string }): Promise<{ reachable: boolean; tcp?: boolean; version?: string; error?: string; needSecret?: boolean }> {
+  const { data } = await api.post('/aria2/test', body);
+  return data;
+}
+
 export async function rpcCall(connId: number, method: string, params: any[] = []): Promise<any> {
   const { data } = await api.post(`/aria2/connections/${connId}/rpc`, { method, params });
   const payload = data.data;
@@ -250,7 +255,7 @@ export function formatBytes(bytes: number): string {
 export function formatEta(seconds: number): string {
   if (!seconds || seconds < 0 || !isFinite(seconds) || seconds > 86400 * 365) return '∞';
   if (seconds < 60) return Math.round(seconds) + 's';
-  if (seconds < 3600) return Math.floor(seconds / 60) + 'm' + Math.round((seconds % 60) / 10) + 's';
+  if (seconds < 3600) return Math.floor(seconds / 60) + 'm' + Math.floor(seconds % 60) + 's';
   if (seconds < 86400) return Math.floor(seconds / 3600) + 'h' + Math.floor((seconds % 3600) / 60) + 'm';
   return Math.floor(seconds / 86400) + 'd' + Math.floor((seconds % 86400) / 3600) + 'h';
 }

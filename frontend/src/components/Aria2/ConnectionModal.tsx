@@ -6,7 +6,7 @@ import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from '@heroui/d
 import { Spinner } from '@heroui/spinner';
 import toast from 'react-hot-toast';
 import { ChevronDown, TestTube as Test, AlertTriangle } from 'lucide-react';
-import { createConnection, updateConnection, testConnection, type Aria2Connection } from '../../store/aria2-api';
+import { createConnection, updateConnection, testConnection, testUnsavedConnection, type Aria2Connection } from '../../store/aria2-api';
 
 interface Props {
   isOpen: boolean;
@@ -60,16 +60,17 @@ export default function ConnectionModal({ isOpen, editing, onClose, onSaved }: P
   const handleTest = async () => {
     if (!host.trim()) return;
     setSecretError('');
-    let connId = editing?.id;
-    if (!connId) {
-      const created = await createConnection({ name: name.trim() || 'temp', protocol, host: host.trim(), port: parseInt(port), secret });
-      connId = created.id;
-    } else if (secret || (editing?.secret && editing.secret !== '••••••••')) {
-      await updateConnection(connId, { name: name.trim(), protocol, host: host.trim(), port: parseInt(port), secret: secret || undefined });
-    }
     setTesting(true);
     try {
-      const result = await testConnection(connId);
+      const parsedPort = parseInt(port, 10) || 6800;
+      const unchangedExisting = editing
+        && !secret
+        && editing.host === host.trim()
+        && editing.port === parsedPort
+        && editing.protocol === protocol;
+      const result = unchangedExisting
+        ? await testConnection(editing.id)
+        : await testUnsavedConnection({ host: host.trim(), port: parsedPort, protocol, secret });
       if (result.reachable) {
         setSecretError('');
         toast.success(`连接成功！Aria2 ${result.version}`);
@@ -83,8 +84,11 @@ export default function ConnectionModal({ isOpen, editing, onClose, onSaved }: P
           toast.error(result.error || '连接失败');
         }
       }
-    } catch { toast.error('测试失败'); }
-    finally { setTesting(false); }
+    } catch (e: any) {
+      toast.error(e?.response?.data?.error || '测试失败');
+    } finally {
+      setTesting(false);
+    }
   };
 
   return (

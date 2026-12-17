@@ -22,6 +22,8 @@ import {
   loginStorage,
   getThumbnailUrl,
   getVideoDuration,
+  getStorageToken,
+  decodeJwtPayload,
 } from '../store/api';
 import { useLocalDevice, isMediaFile, type LocalFile } from '../store/local-device-store';
 import { getFileEmoji } from '../utils/file-icons';
@@ -340,7 +342,7 @@ function StorageAuthModal({ onAuth, onDismiss }: { onAuth: () => void; onDismiss
                 </div>
                 <div className="text-gray-500 leading-relaxed">
                   <div>1. 查看运行后端的 CMD 窗口中的 "Storage Key:" 行</div>
-                  <div>2. 或浏览器打开 <span className="text-yellow-500">http://localhost:3001/api/auth/storage-key</span></div>
+                  <div>2. 或浏览器打开 <span className="text-yellow-500">{window.location.origin}/api/auth/storage-key</span></div>
                   <div className="mt-1 text-[10px] text-gray-600">（独立于登录密钥，格式: ST-XXXXXXXXXXXXXXXXXXXXXXXX）</div>
                 </div>
               </div>
@@ -420,14 +422,9 @@ function FileBrowser({ onLock }: { onLock: () => void }) {
   const [tokenRemaining, setTokenRemaining] = useState(0);
   useEffect(() => {
     const updateRemaining = () => {
-      const token = localStorage.getItem('lantern_storage_token');
-      if (!token) { setTokenRemaining(0); return; }
-      try {
-        const parts = token.split('.');
-        if (parts.length !== 3) { setTokenRemaining(0); return; }
-        const payload = JSON.parse(atob(parts[1]));
-        setTokenRemaining(Math.max(0, payload.exp - Date.now()));
-      } catch { setTokenRemaining(0); }
+      const payload = decodeJwtPayload(getStorageToken());
+      if (!payload || typeof payload.exp !== 'number') { setTokenRemaining(0); return; }
+      setTokenRemaining(Math.max(0, payload.exp - Date.now()));
     };
     updateRemaining();
     const t = setInterval(updateRemaining, 10000);
@@ -590,10 +587,8 @@ function FileBrowser({ onLock }: { onLock: () => void }) {
               <Music size={16} className="text-primary-600" />
             </div>
             <div className="min-w-0 flex-1">
-              <audio controls autoPlay className="w-full h-8"
-                onEnded={closeMedia}>
-                <source src={mediaUrl} />
-              </audio>
+              <audio key={mediaUrl} src={mediaUrl} controls autoPlay className="w-full h-8"
+                onEnded={closeMedia} />
             </div>
             <button onClick={closeMedia} className="p-1 text-gray-400 hover:text-red-500">
               <X size={16} />

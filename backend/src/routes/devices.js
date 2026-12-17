@@ -13,55 +13,53 @@ function atomicSleep(ms) {
 
 function collectLocalDisks() {
   const disks = [];
+  const fb = (b) => {
+    const tb = b / (1024 * 1024 * 1024 * 1024);
+    if (tb >= 1) return `${tb.toFixed(2)} TB`;
+    const gb = b / (1024 * 1024 * 1024);
+    return `${gb.toFixed(1)} GB`;
+  };
   if (process.platform === 'win32') {
     try {
       const output = execSync(
-        'wmic logicaldisk where DriveType=3 get DeviceID,Size,FreeSpace /format:csv',
-        { encoding: 'utf8', timeout: 5000 }
+        `powershell -NoProfile -Command "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $_.DeviceID + '|' + $_.Size + '|' + $_.FreeSpace }"`,
+        { encoding: 'utf8', timeout: 8000, windowsHide: true }
       );
-      const lines = output.split('\n').filter(Boolean);
-      for (const line of lines) {
-        const parts = line.trim().split(',');
-        if (parts.length >= 4) {
-          const drive = parts[1]?.replace(/"|\s/g, '') || '';
-          const total = parseInt(parts[2], 10);
-          const free = parseInt(parts[3], 10);
-          if (drive && !isNaN(total) && total > 0) {
-            const used = total - free;
-            const fb = (b) => { const gb=b/(1024*1024*1024); return `${gb.toFixed(1)} GB`; };
-            disks.push({
-              drive, label: drive,
-              total, used, free: Math.max(free, 0),
-              percent: Math.round(((used) / total) * 100),
-              totalFormatted: fb(total),
-              usedFormatted: fb(used),
-              freeFormatted: fb(Math.max(free, 0)),
-            });
-          }
+      for (const line of output.split('\n').map(l => l.trim()).filter(Boolean)) {
+        const [drive, sizeStr, freeStr] = line.split('|');
+        const total = parseInt(sizeStr, 10);
+        const free = parseInt(freeStr, 10);
+        if (drive && !isNaN(total) && total > 0 && !isNaN(free)) {
+          const used = Math.max(total - free, 0);
+          disks.push({
+            drive, label: drive,
+            total, used, free: Math.max(free, 0),
+            percent: Math.round((used / total) * 100),
+            totalFormatted: fb(total),
+            usedFormatted: fb(used),
+            freeFormatted: fb(Math.max(free, 0)),
+          });
         }
       }
     } catch {}
   } else {
     try {
-      const output = execSync('df -B1 --output=source,target,size,used,avail 2>/dev/null | tail -n +2',
-        { encoding: 'utf8', timeout: 5000 }
-      );
-      const lines = output.split('\n').filter(Boolean);
-      for (const line of lines) {
-        const parts = line.trim().split(/\s+/);
-        if (parts.length >= 5 && parts[0].startsWith('/') && !parts[0].startsWith('/dev/loop') && !parts[0].startsWith('/dev/ram')) {
-          const total = parseInt(parts[2], 10);
-          const used = parseInt(parts[3], 10);
-          const free = parseInt(parts[4], 10);
+      const output = execSync('df -B1 -P 2>/dev/null | tail -n +2', { encoding: 'utf8', timeout: 5000 });
+      for (const line of output.split('\n').map(l => l.trim()).filter(Boolean)) {
+        const parts = line.split(/\s+/);
+        if (parts.length >= 6 && parts[0].startsWith('/') && !parts[0].startsWith('/dev/loop') && !parts[0].startsWith('/dev/ram')) {
+          const total = parseInt(parts[1], 10);
+          const used = parseInt(parts[2], 10);
+          const free = parseInt(parts[3], 10);
+          const mount = parts.slice(5).join(' ');
           if (!isNaN(total) && total > 0) {
-            const fb = (b) => { const gb=b/(1024*1024*1024); return `${gb.toFixed(1)} GB`; };
             disks.push({
-              drive: parts[0], label: parts[1],
-              total, used, free,
-              percent: Math.round((used / total) * 100),
+              drive: parts[0], label: mount || parts[0],
+              total, used: used || 0, free: free || 0,
+              percent: Math.round(((used || 0) / total) * 100),
               totalFormatted: fb(total),
-              usedFormatted: fb(used),
-              freeFormatted: fb(free),
+              usedFormatted: fb(used || 0),
+              freeFormatted: fb(free || 0),
             });
           }
         }
@@ -137,9 +135,9 @@ router.get('/:id/detail', async (req, res) => {
   }
 });
 
-router.post('/:id/identify', (req, res) => {
+router.post('/:id/identify', async (req, res) => {
   try {
-    const result = identifyDevice(parseInt(req.params.id), req.body);
+    const result = await identifyDevice(parseInt(req.params.id, 10), req.body || {});
     if (!result) return res.status(404).json({ error: 'Device not found' });
     res.json({ device: result });
   } catch (e) {
@@ -149,7 +147,7 @@ router.post('/:id/identify', (req, res) => {
 
 router.post('/:id/scan-ports', async (req, res) => {
   try {
-    const ports = await scanDevicePortsById(parseInt(req.params.id));
+    const ports = await scanDevicePortsById(parseInt(req.params.id, 10));
     if (!ports) return res.status(404).json({ error: 'Device not found' });
     res.json({ ports });
   } catch (e) {
@@ -157,9 +155,9 @@ router.post('/:id/scan-ports', async (req, res) => {
   }
 });
 
-router.post('/:id/wake', (req, res) => {
+router.post('/:id/wake', async (req, res) => {
   try {
-    const result = wakeDevice(parseInt(req.params.id));
+    const result = await wakeDevice(parseInt(req.params.id, 10));
     res.json(result);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -179,10 +177,25 @@ router.delete('/:id', (req, res) => {
   res.json({ success: true });
 });
 
+function maskMonitoringConfig(row) {
+  if (!row) return row;
+  let parsedData = {};
+  try { parsedData = row.collected_data ? JSON.parse(row.collected_data) : {}; } catch {}
+  return {
+    ...row,
+    collected_data: parsedData,
+    has_password: Boolean(row.password),
+    has_private_key: Boolean(row.private_key),
+    password: row.password ? '••••••••' : '',
+    private_key: row.private_key ? '••••••••' : '',
+  };
+}
+
 router.get('/:id/monitoring-config', (req, res) => {
   try {
     ensureMonitoringTable();
-    const id = parseInt(req.params.id);
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid device id' });
     const row = queryOne('SELECT * FROM monitoring_config WHERE device_id = ?', [id]);
     if (!row) {
       return res.json({
@@ -192,16 +205,15 @@ router.get('/:id/monitoring-config', (req, res) => {
         username: '',
         password: '',
         private_key: '',
+        has_password: false,
+        has_private_key: false,
         snmp_community: 'public',
         enabled: 0,
         last_collected: null,
         collected_data: {},
       });
     }
-    row.collected_data = row.collected_data ? JSON.parse(row.collected_data) : {};
-    row.password = decrypt(row.password || '');
-    row.private_key = decrypt(row.private_key || '');
-    res.json(row);
+    res.json(maskMonitoringConfig(row));
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -210,48 +222,49 @@ router.get('/:id/monitoring-config', (req, res) => {
 router.patch('/:id/monitoring-config', (req, res) => {
   try {
     ensureMonitoringTable();
-    const id = parseInt(req.params.id);
-    const { method, ssh_port, username, password, private_key, snmp_community, enabled } = req.body;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid device id' });
+    const dev = queryOne('SELECT id FROM devices WHERE id = ?', [id]);
+    if (!dev) return res.status(404).json({ error: 'Device not found' });
+
+    const { method, ssh_port, username, password, private_key, snmp_community, enabled } = req.body || {};
 
     const existing = queryOne('SELECT id, password, private_key FROM monitoring_config WHERE device_id = ?', [id]);
     if (existing) {
       const sets = [];
       const vals = [];
       if (method !== undefined) { sets.push('method = ?'); vals.push(method); }
-      if (ssh_port !== undefined) { sets.push('ssh_port = ?'); vals.push(ssh_port); }
-      if (username !== undefined) { sets.push('username = ?'); vals.push(username); }
-      if (password !== undefined) {
-        if (password === '' || password === '••••••••') {
-        } else {
-          sets.push('password = ?'); vals.push(encrypt(password));
-        }
+      if (ssh_port !== undefined) {
+        const p = parseInt(ssh_port, 10);
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) { sets.push('ssh_port = ?'); vals.push(p); }
       }
-      if (private_key !== undefined) {
-        if (private_key === '' || private_key === '••••••••') {
-        } else {
-          sets.push('private_key = ?'); vals.push(encrypt(private_key));
-        }
+      if (username !== undefined) { sets.push('username = ?'); vals.push(String(username)); }
+      if (password !== undefined && password !== '••••••••') {
+        sets.push('password = ?');
+        vals.push(password === '' ? '' : encrypt(password));
       }
-      if (snmp_community !== undefined) { sets.push('snmp_community = ?'); vals.push(snmp_community); }
+      if (private_key !== undefined && private_key !== '••••••••') {
+        sets.push('private_key = ?');
+        vals.push(private_key === '' ? '' : encrypt(private_key));
+      }
+      if (snmp_community !== undefined) { sets.push('snmp_community = ?'); vals.push(String(snmp_community)); }
       if (enabled !== undefined) { sets.push('enabled = ?'); vals.push(enabled ? 1 : 0); }
       if (sets.length > 0) {
         vals.push(id);
         runSql(`UPDATE monitoring_config SET ${sets.join(', ')} WHERE device_id = ?`, vals);
       }
     } else {
+      const encPass = (password && password !== '••••••••') ? encrypt(password) : '';
+      const encKey = (private_key && private_key !== '••••••••') ? encrypt(private_key) : '';
+      const safePort = (Number.isInteger(parseInt(ssh_port, 10)) && parseInt(ssh_port, 10) >= 1 && parseInt(ssh_port, 10) <= 65535) ? parseInt(ssh_port, 10) : 22;
       runSql(
         'INSERT INTO monitoring_config (device_id, method, ssh_port, username, password, private_key, snmp_community, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [id, method || 'auto', ssh_port || 22, username || '', encrypt(password || ''), encrypt(private_key || ''), snmp_community || 'public', enabled ? 1 : 0]
+        [id, method || 'auto', safePort, username || '', encPass, encKey, snmp_community || 'public', enabled ? 1 : 0]
       );
     }
 
     const row = queryOne('SELECT * FROM monitoring_config WHERE device_id = ?', [id]);
-    if (row) {
-      row.collected_data = row.collected_data ? JSON.parse(row.collected_data) : {};
-      row.password = decrypt(row.password || '');
-      row.private_key = decrypt(row.private_key || '');
-    }
-    res.json(row);
+    res.json(maskMonitoringConfig(row));
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

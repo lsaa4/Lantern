@@ -37,25 +37,27 @@ function getKey() {
 }
 
 export function encrypt(plaintext) {
-  if (!plaintext) return '';
+  if (plaintext === null || plaintext === undefined || plaintext === '') return '';
+  const text = typeof plaintext === 'string' ? plaintext : String(plaintext);
   const key = getKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  let encrypted = cipher.update(plaintext, 'utf8', 'hex');
+  let encrypted = cipher.update(text, 'utf8', 'hex');
   encrypted += cipher.final('hex');
   const authTag = cipher.getAuthTag().toString('hex');
   return `${iv.toString('hex')}:${authTag}:${encrypted}`;
 }
 
 export function decrypt(ciphertext) {
-  if (!ciphertext) return '';
+  if (!ciphertext || typeof ciphertext !== 'string') return '';
   const key = getKey();
   try {
     const [ivHex, authTagHex, encryptedHex] = ciphertext.split(':');
     if (!ivHex || !authTagHex || !encryptedHex) return '';
     const iv = Buffer.from(ivHex, 'hex');
     const authTag = Buffer.from(authTagHex, 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    if (iv.length !== 12 || authTag.length !== 16) return '';
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
     decipher.setAuthTag(authTag);
     let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
     decrypted += decipher.final('utf8');

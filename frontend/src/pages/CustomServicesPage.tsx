@@ -20,7 +20,7 @@ import ServiceIframeView from '../components/ServiceIframeView';
 import ApiDebugger from '../components/ApiDebugger';
 import {
   fetchCustomServices, createCustomService, updateCustomService,
-  deleteCustomService, probeCustomService, type CustomService,
+  deleteCustomService, probeCustomService, type CustomService, type CustomServicePayload,
 } from '../store/api';
 
 const ICON_OPTIONS = [
@@ -128,7 +128,7 @@ function ServiceCard({ svc, onOpen, onProbe, onDebug, onEdit, onDelete }: {
 
 function CreateEditForm({ service, onSave, onCancel }: {
   service: CustomService | null;
-  onSave: (data: Partial<CustomService>) => void;
+  onSave: (data: CustomServicePayload) => void;
   onCancel: () => void;
 }) {
   const { t } = useT();
@@ -156,7 +156,7 @@ function CreateEditForm({ service, onSave, onCancel }: {
       base_path: basePath || '/',
       icon,
       color,
-      api_paths: JSON.stringify(apiPaths.split(',').map(s => s.trim()).filter(Boolean)),
+      api_paths: apiPaths.split(',').map(s => s.trim()).filter(Boolean),
       api_methods: apiMethods,
       notes,
     });
@@ -269,19 +269,19 @@ export default function CustomServicesPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  const handleCreate = async (data: Partial<CustomService>) => {
+  const handleCreate = async (data: CustomServicePayload) => {
     try {
-      await createCustomService(data as any);
+      await createCustomService(data);
       toast.success(t('custom.created'));
       setShowForm(false);
       load();
     } catch { toast.error(t('saveFailed')); }
   };
 
-  const handleUpdate = async (data: Partial<CustomService>) => {
+  const handleUpdate = async (data: CustomServicePayload) => {
     if (!editingService) return;
     try {
-      await updateCustomService(editingService.id, data as any);
+      await updateCustomService(editingService.id, data);
       toast.success(t('custom.updated'));
       setEditingService(null);
       load();
@@ -356,6 +356,7 @@ export default function CustomServicesPage() {
       {editingService && (
         <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }}>
           <CreateEditForm
+            key={editingService.id}
             service={editingService}
             onSave={handleUpdate}
             onCancel={() => setEditingService(null)}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -37,12 +38,14 @@ type SSDPDevice struct {
 }
 
 func QuerySSDP(timeoutMs int) []SSDPDevice {
-	addr, err := net.ResolveUDPAddr("udp", "239.255.255.250:1900")
+	dest, err := net.ResolveUDPAddr("udp4", "239.255.255.250:1900")
 	if err != nil {
 		return nil
 	}
 
-	conn, err := net.ListenMulticastUDP("udp", nil, addr)
+	// Use an ephemeral unicast UDP socket so UPnP devices' unicast M-SEARCH replies
+	// are received cleanly on both Windows and Linux without conflicting on port 1900.
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return nil
 	}
@@ -63,7 +66,6 @@ func QuerySSDP(timeoutMs int) []SSDPDevice {
 			"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n",
 			st,
 		)
-		dest, _ := net.ResolveUDPAddr("udp", "239.255.255.250:1900")
 		conn.WriteToUDP([]byte(msg), dest)
 	}
 
@@ -94,8 +96,8 @@ func QuerySSDP(timeoutMs int) []SSDPDevice {
 	ch := make(chan result, len(locationMap))
 	sem := make(chan struct{}, 20)
 
-	for url, ip := range locationMap {
-		go func(url, ip string) {
+	for locURL, ip := range locationMap {
+		go func(locURL, ip string) {
 			defer func() {
 				if r := recover(); r != nil {
 					ch <- result{ip, nil}
@@ -104,14 +106,14 @@ func QuerySSDP(timeoutMs int) []SSDPDevice {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			dev := fetchSSDPDescription(url)
+			dev := fetchSSDPDescription(locURL, ip)
 			if dev != nil {
 				dev.IP = ip
 				ch <- result{ip, dev}
 			} else {
 				ch <- result{ip, nil}
 			}
-		}(url, ip)
+		}(locURL, ip)
 	}
 
 	var devices []SSDPDevice
@@ -125,9 +127,26 @@ func QuerySSDP(timeoutMs int) []SSDPDevice {
 	return devices
 }
 
-func fetchSSDPDescription(url string) *SSDPDevice {
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url)
+func fetchSSDPDescription(rawURL string, expectedIP string) *SSDPDevice {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil
+	}
+	// SSRF defense: LOCATION host must match the UDP responder's IP
+	if expectedIP != "" && u.Hostname() != expectedIP {
+		return nil
+	}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: sharedHTTPTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(rawURL)
 	if err != nil {
 		return nil
 	}

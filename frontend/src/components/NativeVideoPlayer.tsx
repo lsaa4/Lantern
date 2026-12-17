@@ -66,6 +66,7 @@ export default function NativeVideoPlayer({ src, type, title, onClose, filePath,
 
   // Reload video when src changes
   useEffect(() => {
+    setError(null);
     if (videoRef.current) {
       videoRef.current.load();
     }
@@ -74,7 +75,10 @@ export default function NativeVideoPlayer({ src, type, title, onClose, filePath,
   // Fetch media info via ffprobe
   useEffect(() => {
     if (!filePath) return;
-    getMediaInfo(filePath, mountId).then(setInfo).catch(() => {});
+    let cancelled = false;
+    setInfo(null);
+    getMediaInfo(filePath, mountId).then(d => { if (!cancelled) setInfo(d); }).catch(() => {});
+    return () => { cancelled = true; };
   }, [filePath, mountId]);
 
   // Apply CSS filters to the video element
@@ -167,26 +171,37 @@ export default function NativeVideoPlayer({ src, type, title, onClose, filePath,
               className="absolute top-14 left-3 right-3 z-10 bg-black/75 backdrop-blur rounded-xl p-3 flex items-center gap-3 flex-wrap"
             >
               <div className="flex gap-1.5 flex-1 flex-wrap">
-                {info?.videoCodec && (
-                  <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-green-400 font-mono">
-                    {info.videoCodec.toUpperCase()}
-                  </span>
-                )}
-                {info?.width && info?.height && (
-                  <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-blue-300 font-mono">
-                    {info.width}×{info.height}
-                  </span>
-                )}
-                {info?.bitrate ? (
-                  <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-yellow-300 font-mono">
-                    {fmtBitrate(info.bitrate)}
-                  </span>
-                ) : null}
-                {info?.fps ? (
-                  <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-purple-300 font-mono">
-                    {info.fps}fps
-                  </span>
-                ) : null}
+                {(() => {
+                  const v = info?.streams && !Array.isArray(info.streams) ? info.streams.video : null;
+                  const vCodec = info?.videoCodec || v?.codec;
+                  const vWidth = info?.width || v?.width;
+                  const vHeight = info?.height || v?.height;
+                  const vFps = info?.fps || v?.fps;
+                  return (
+                    <>
+                      {vCodec && (
+                        <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-green-400 font-mono">
+                          {String(vCodec).toUpperCase()}
+                        </span>
+                      )}
+                      {vWidth && vHeight && (
+                        <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-blue-300 font-mono">
+                          {vWidth}×{vHeight}
+                        </span>
+                      )}
+                      {info?.bitrate ? (
+                        <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-yellow-300 font-mono">
+                          {fmtBitrate(info.bitrate)}
+                        </span>
+                      ) : null}
+                      {vFps ? (
+                        <span className="text-xs px-2 py-0.5 rounded bg-black/60 text-purple-300 font-mono">
+                          {vFps}fps
+                        </span>
+                      ) : null}
+                    </>
+                  );
+                })()}
               </div>
               <div className="text-sm font-mono text-white whitespace-nowrap">
                 {fmtTime(currentTime)} / {fmtTime(duration)}

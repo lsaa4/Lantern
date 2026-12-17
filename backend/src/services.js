@@ -5,6 +5,7 @@ import { networkInterfaces } from 'os';
 import { getSetting } from './settings.js';
 import { notify } from './notifier.js';
 import { scanLAN } from './discover.js';
+import { isValidHost, isDangerousHost, isValidProtocol, parseValidPort, normalizeHost, normalizeProxyPath } from './net-guard.js';
 
 // ── Self-hosted Service Definitions ──────────────────────────
 // Each service: name, port, protocol, path, description, color, icon, apiPattern
@@ -75,6 +76,7 @@ export const SERVICE_DEFS = {
     color: '#1e40af',
     icon: 'play',
     category: 'media',
+    apiType: 'jellyfin',
     statusPath: '/System/Info/Public',
     statusMethod: 'GET',
   },
@@ -87,6 +89,7 @@ export const SERVICE_DEFS = {
     color: '#52b54b',
     icon: 'play',
     category: 'media',
+    apiType: 'emby',
     // Emby shares port with Jellyfin — detect by response
     statusPath: '/emby/System/Info/Public',
     statusMethod: 'GET',
@@ -239,51 +242,67 @@ export const CATEGORY_LABELS = {
 };
 
 // ── HTTP/HTTPS probe for service verification ─────────────────
-export function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', reqBody = null, extraHeaders = {}) {
+export function httpProbe(ip, port, protocol, path, timeout = 3000, method = 'GET', reqBody = null, extraHeaders = {}, maxBodySize = 65536) {
   return new Promise((resolve) => {
-    const mod = protocol === 'https' ? https : http;
-    const url = `${protocol}://${ip}:${port}${path || '/'}`;
+    const proto = protocol === 'https' ? 'https' : 'http';
+    const safePort = parseValidPort(port);
+    const safePath = normalizeProxyPath(path || '/');
+    if (!isValidHost(ip) || !safePort || !safePath || isDangerousHost(ip, { allowLoopback: true })) {
+      return resolve({ reachable: false });
+    }
+    const mod = proto === 'https' ? https : http;
     const options = {
+      hostname: normalizeHost(ip),
+      port: safePort,
+      path: safePath,
       method,
       timeout,
       rejectUnauthorized: false,
       headers: { ...extraHeaders },
     };
-    if (reqBody && method === 'POST') {
-      const bodyStr = typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody);
-      options.headers['Content-Type'] = 'application/json';
+    let bodyStr = null;
+    if (reqBody != null && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+      bodyStr = typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody);
+      if (!Object.keys(options.headers).some(k => k.toLowerCase() === 'content-type')) {
+        options.headers['Content-Type'] = 'application/json';
+      }
       options.headers['Content-Length'] = String(Buffer.byteLength(bodyStr));
     }
-    const req = mod.request(url, options, (res) => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; if (body.length > 65536) req.destroy(); });
-      res.on('end', () => {
-        resolve({
-          reachable: true,
-          statusCode: res.statusCode,
-          headers: res.headers,
-          body: body.slice(0, 4096),
-        });
-      });
-    });
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    const req = mod.request(options, (res) => {
+      const chunks = [];
+      let totalLen = 0;
+      let truncated = false;
+      res.on('data', chunk => {
+        if (totalLen < maxBodySize) {
+          const remaining = maxBodySize - totalLen;
+          chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+          totalLen += chunk.length;
+        }
+        if (totalLen >= maxBodySize && !truncated) {
+          truncated = true;
+          const body = Buffer.concat(chunks).toString('utf8');
+          done({ reachable: true, statusCode: res.statusCode, headers: res.headers, body, truncated: true });
+          req.destroy();
+        }
+      });
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        done({ reachable: true, statusCode: res.statusCode, headers: res.headers, body, truncated });
+      });
+    });
     req.on('error', () => done({ reachable: false }));
     req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
-    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout);
-    if (reqBody && method === 'POST') {
-      req.write(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody));
+    const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout + 500);
+    if (bodyStr !== null) {
+      req.write(bodyStr);
     }
     req.end();
   });
 }
 
 // ── Flexible HTTP probe with form-urlencoded / cookie / large body support ──
-// Unlike httpProbe (which forces JSON and truncates at 4KB), this function:
-//   1. Supports form-urlencoded, multipart, or custom Content-Type
-//   2. Accepts a cookie string for session-based auth (qBittorrent SID)
-//   3. Allows configurable max response body size (default 256KB)
-//   4. Accepts body as string, Buffer, or object (auto-converted to form-urlencoded)
 export function httpProbeForm(ip, port, protocol, path, options = {}) {
   const {
     timeout = 5000,
@@ -296,13 +315,18 @@ export function httpProbeForm(ip, port, protocol, path, options = {}) {
   } = options;
 
   return new Promise((resolve) => {
-    const mod = protocol === 'https' ? https : http;
-    const url = `${protocol}://${ip}:${port}${path || '/'}`;
+    const proto = protocol === 'https' ? 'https' : 'http';
+    const safePort = parseValidPort(port);
+    const safePath = normalizeProxyPath(path || '/');
+    if (!isValidHost(ip) || !safePort || !safePath || isDangerousHost(ip, { allowLoopback: true })) {
+      return resolve({ reachable: false });
+    }
+    const mod = proto === 'https' ? https : http;
     const reqHeaders = { ...headers };
     if (cookie) reqHeaders['Cookie'] = cookie;
 
     let bodyData = null;
-    if (body != null && (method === 'POST' || method === 'PUT')) {
+    if (body != null && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
       if (Buffer.isBuffer(body)) {
         bodyData = body;
         if (!reqHeaders['Content-Type']) {
@@ -332,33 +356,46 @@ export function httpProbeForm(ip, port, protocol, path, options = {}) {
     }
 
     const reqOptions = {
+      hostname: normalizeHost(ip),
+      port: safePort,
+      path: safePath,
       method,
       timeout,
       rejectUnauthorized: false,
       headers: reqHeaders,
     };
 
-    const req = mod.request(url, reqOptions, (res) => {
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+
+    const req = mod.request(reqOptions, (res) => {
       const chunks = [];
       let totalLen = 0;
+      let truncated = false;
       res.on('data', (chunk) => {
-        totalLen += chunk.length;
-        if (totalLen <= maxBodySize) {
-          chunks.push(chunk);
+        if (totalLen < maxBodySize) {
+          const remaining = maxBodySize - totalLen;
+          chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+          totalLen += chunk.length;
+        }
+        if (totalLen >= maxBodySize && !truncated) {
+          truncated = true;
+          const buf = Buffer.concat(chunks);
+          done({ reachable: true, statusCode: res.statusCode, headers: res.headers, body: buf.toString('utf8'), truncated: true });
+          req.destroy();
         }
       });
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
-        resolve({
+        done({
           reachable: true,
           statusCode: res.statusCode,
           headers: res.headers,
-          body: buf.toString('utf8').slice(0, maxBodySize),
+          body: buf.toString('utf8'),
+          truncated,
         });
       });
     });
-    let settled = false;
-    const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
     req.on('error', () => done({ reachable: false }));
     req.on('timeout', () => { req.destroy(); done({ reachable: false }); });
     const timer = setTimeout(() => { req.destroy(); done({ reachable: false }); }, timeout + 500);
@@ -383,8 +420,8 @@ function identifyServiceFromResponse(port, protocol, path, response) {
   if (port === 6800 && response.reachable) return 'aria2'; // JSON-RPC — reachable after POST probe
   if (port === 8080 && (server.includes('qbittorrent') || body.includes('qbittorrent'))) return 'qbittorrent';
   if (port === 9091 && (response.statusCode === 409 || response.statusCode === 301 || response.statusCode === 200)) return 'transmission';
-  if (port === 8096 && (body.includes('jellyfin') || body.includes('"id"') || body.includes('"name"'))) return 'jellyfin';
-  if (port === 8096 && (body.includes('emby') || server.includes('emby'))) return 'emby';
+  if (port === 8096 && (body.includes('emby') || server.includes('emby') || (path || '').includes('/emby/'))) return 'emby';
+  if (port === 8096 && (body.includes('jellyfin') || (body.includes('"productname"') && !body.includes('emby')) || (body.includes('"id"') && body.includes('"servername"')))) return 'jellyfin';
   if (port === 32400 && (server.includes('plex') || body.includes('plex'))) return 'plex';
   if (port === 8123 && (body.includes('home assistant') || body.includes('homeassistant') || response.statusCode === 401)) return 'homeassistant';
   if (port === 9090 && (body.includes('clash') || body.includes('hello'))) return 'clash';
@@ -518,7 +555,8 @@ export async function discoverAllServices() {
         const exists = allServices.some(s => s.deviceId === localDevice.id && s.port === svc.port);
         if (!exists) {
           svc.deviceId = localDevice.id;
-          svc.deviceIp = localDevice.ip;
+          // Preserve 127.0.0.1 so subsequent polls reach loopback-only services
+          svc.deviceIp = '127.0.0.1';
           allServices.push(svc);
         }
       }
@@ -527,11 +565,21 @@ export async function discoverAllServices() {
     }
   }
 
-  // Save discovered services to DB via upsert
+  // Save discovered services to DB via ON CONFLICT DO UPDATE (preserves row id & qb_credentials_<id>)
   for (const svc of allServices) {
-    runSql(`INSERT OR REPLACE INTO discovered_services 
+    runSql(`INSERT INTO discovered_services
       (device_id, device_ip, service_id, service_name, port, protocol, url, category, color, icon, description, is_reachable, status_code, last_checked)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+      ON CONFLICT(device_id, port) DO UPDATE SET
+        device_ip = excluded.device_ip,
+        service_id = CASE WHEN discovered_services.service_id = 'unknown' THEN excluded.service_id ELSE discovered_services.service_id END,
+        category = excluded.category,
+        color = excluded.color,
+        icon = excluded.icon,
+        description = excluded.description,
+        is_reachable = excluded.is_reachable,
+        status_code = excluded.status_code,
+        last_checked = datetime('now', 'localtime')`,
       [svc.deviceId, svc.deviceIp, svc.serviceId, svc.serviceName,
        svc.port, svc.protocol, svc.url, svc.category, svc.color,
        svc.icon, svc.description, svc.reachable ? 1 : 0, svc.statusCode || null]);
@@ -545,7 +593,7 @@ export async function discoverAllServices() {
 export function getDiscoveredServices(deviceId = null) {
   try {
     let sql = `SELECT ds.*, d.hostname, d.custom_name, d.ip as device_ip_from_devices,
-      COALESCE(d.custom_name, d.hostname, d.ip, 'Unknown') as device_name
+      COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), d.ip, 'Unknown') as device_name
       FROM discovered_services ds
       LEFT JOIN devices d ON ds.device_id = d.id`;
     const params = [];
@@ -574,7 +622,10 @@ export async function checkServiceStatus(serviceId) {
     return { ...svc, is_reachable: open ? 1 : 0 };
   }
 
-  const response = await httpProbe(svc.device_ip, svc.port, svc.protocol, def.statusPath, 3000);
+  const response = await httpProbe(
+    svc.device_ip, svc.port, svc.protocol, def.statusPath, 3000,
+    def.statusMethod || 'GET', def.statusBody || null
+  );
   runSql("UPDATE discovered_services SET is_reachable = ?, status_code = ?, last_checked = datetime('now','localtime') WHERE id = ?",
     [response.reachable ? 1 : 0, response.statusCode || null, serviceId]);
   
@@ -596,13 +647,43 @@ export function updateService(serviceId, data) {
 
   const updates = [];
   const vals = [];
-  const allowed = ['device_ip', 'port', 'protocol', 'service_name', 'url'];
-  for (const k of allowed) {
-    if (k in data && data[k] !== undefined && data[k] !== '') {
-      updates.push(`${k} = ?`);
-      vals.push(String(data[k]).trim().slice(0, 500));
+
+  if ('device_ip' in data && data.device_ip !== undefined && data.device_ip !== '') {
+    const ip = String(data.device_ip).trim();
+    if (!isValidHost(ip) || isDangerousHost(ip, { allowLoopback: true })) {
+      throw new Error('无效的设备 IP 或主机名');
     }
+    updates.push('device_ip = ?');
+    vals.push(ip);
   }
+  if ('port' in data && data.port !== undefined && data.port !== '') {
+    const p = parseValidPort(data.port);
+    if (!p) throw new Error('无效的端口号 (1-65535)');
+    updates.push('port = ?');
+    vals.push(p);
+  }
+  if ('protocol' in data && data.protocol !== undefined && data.protocol !== '') {
+    const proto = String(data.protocol).trim().toLowerCase();
+    if (!isValidProtocol(proto)) throw new Error('协议仅支持 http 或 https');
+    updates.push('protocol = ?');
+    vals.push(proto);
+  }
+  if ('service_name' in data && data.service_name !== undefined && data.service_name !== '') {
+    updates.push('service_name = ?');
+    vals.push(String(data.service_name).trim().slice(0, 200));
+  }
+  if ('url' in data && data.url !== undefined && data.url !== '') {
+    const uStr = String(data.url).trim().slice(0, 500);
+    try {
+      const parsed = new URL(uStr);
+      if (!isValidProtocol(parsed.protocol.replace(/:$/, ''))) throw new Error('bad');
+    } catch {
+      throw new Error('无效的服务 URL');
+    }
+    updates.push('url = ?');
+    vals.push(uStr);
+  }
+
   if (updates.length === 0) return svc;
 
   vals.push(serviceId);
@@ -632,7 +713,7 @@ export function startServicePolling() {
           if (result && result.is_reachable === 0 && svc.is_reachable === 1) {
             const alertEnabled = getSetting('services.alert_offline');
             if (alertEnabled === 'true' || alertEnabled === true) {
-              notify('offline', { ip: svc.device_ip, hostname: svc.service_name, vendor: '', oldValue: 'online', newValue: 'offline' });
+              notify('service_offline', { ip: svc.device_ip, hostname: svc.service_name, vendor: '', oldValue: 'online', newValue: 'offline' });
             }
           }
         } catch {}

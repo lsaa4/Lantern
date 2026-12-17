@@ -3,6 +3,7 @@ import type { Device } from '../types/device';
 export const OS_COLORS: Record<string, string> = {
   'Windows': '#00a4ef',
   'macOS': '#a3a3a3',
+  'iOS': '#60a5fa',
   'Linux': '#f97316',
   'Android': '#4ade80',
   'Embedded': '#fbbf24',
@@ -32,6 +33,7 @@ export const TYPE_LABELS: Record<string, string> = {
 export const OS_LABELS: Record<string, string> = {
   'Windows': 'Windows',
   'macOS': 'macOS',
+  'iOS': 'iOS',
   'Linux': 'Linux',
   'Android': 'Android',
   'Embedded': '嵌入式',
@@ -94,12 +96,19 @@ export function parseTags(tags: string): string[] {
   }
 }
 
-export function parsePorts(ports: string): string {
+export function parsePorts(ports: string | Array<number | string | { port: number; service?: string }>): string {
+  if (!ports) return '-';
   try {
-    const p = JSON.parse(ports);
-    return Array.isArray(p) ? p.join(', ') : ports;
+    const p = typeof ports === 'string' ? JSON.parse(ports) : ports;
+    if (!Array.isArray(p) || p.length === 0) return '-';
+    return p.map((x: any) => {
+      if (x && typeof x === 'object' && 'port' in x) {
+        return x.service ? `${x.port}/${x.service}` : String(x.port);
+      }
+      return String(x);
+    }).join(', ');
   } catch {
-    return ports || '-';
+    return typeof ports === 'string' ? ports : '-';
   }
 }
 

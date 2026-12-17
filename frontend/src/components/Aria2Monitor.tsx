@@ -90,7 +90,7 @@ function mapTask(item: any): Aria2Task {
     errorMessage: String(item.errorMessage || ''),
     infoHash: item.infoHash || (item.bittorrent?.infoHash || ''),
     isBT,
-    createdAt: new Date(parseInt(item.createdAt || '0') * 1000).toLocaleString('zh-CN'),
+    createdAt: item.createdAt ? new Date(parseInt(item.createdAt, 10) * 1000).toLocaleString('zh-CN') : '',
   };
 }
 
@@ -123,10 +123,10 @@ export default function Aria2Monitor({ service, conn }: Props) {
   const [showSettings, setShowSettings] = useState(false);
   const [showConnModal, setShowConnModal] = useState(false);
   const [detailGid, setDetailGid] = useState<string | null>(null);
-  const [waitingOffset, setWaitingOffset] = useState(0);
-  const [stoppedOffset, setStoppedOffset] = useState(0);
-  const [canLoadMoreW, setCanLoadMoreW] = useState(true);
-  const [canLoadMoreS, setCanLoadMoreS] = useState(true);
+  const [waitingLimit, setWaitingLimit] = useState(1000);
+  const [stoppedLimit, setStoppedLimit] = useState(1000);
+  const [canLoadMoreW, setCanLoadMoreW] = useState(false);
+  const [canLoadMoreS, setCanLoadMoreS] = useState(false);
   const [globalLimits, setGlobalLimits] = useState<{ dl: string; ul: string }>({ dl: '', ul: '' });
   const [editLimits, setEditLimits] = useState<{ dl: string; ul: string }>({ dl: '', ul: '' });
   const [savingLimits, setSavingLimits] = useState(false);
@@ -209,44 +209,33 @@ export default function Aria2Monitor({ service, conn }: Props) {
   };
 
   // ── Poll data ──
-  const loadTasks = useCallback(async (override?: { waitingOffset?: number; stoppedOffset?: number }) => {
+  const loadTasks = useCallback(async (override?: { waitingLimit?: number; stoppedLimit?: number }) => {
     if (!connId) return;
-    const wOff = override?.waitingOffset ?? waitingOffset;
-    const sOff = override?.stoppedOffset ?? stoppedOffset;
-    // 只有用户点击"加载更多"（显式传入 override）时合并，轮询一律替换列表
-    const isAppendW = override?.waitingOffset !== undefined && override.waitingOffset > 0;
-    const isAppendS = override?.stoppedOffset !== undefined && override.stoppedOffset > 0;
+    const wLimit = override?.waitingLimit ?? waitingLimit;
+    const sLimit = override?.stoppedLimit ?? stoppedLimit;
     try {
       const [active, waiting, stopped, stat] = await Promise.all([
         tellActive(connId),
-        tellWaiting(connId, wOff),
-        tellStopped(connId, sOff),
+        tellWaiting(connId, 0, wLimit),
+        tellStopped(connId, 0, sLimit),
         getGlobalStat(connId),
       ]);
       failCountRef.current = 0;
-      setActiveTask((Array.isArray(active) ? active : []).map(mapTask));
-      setWaitingTask(prev => {
-        const mapped = (Array.isArray(waiting) ? waiting : []).map(mapTask);
-        if (!(isAppendW && tab === 'waiting')) return mapped;
-        const seen = new Set(prev.map(t => t.gid));
-        return [...prev, ...mapped.filter(t => !seen.has(t.gid))];
-      });
-      setStoppedTask(prev => {
-        const mapped = (Array.isArray(stopped) ? stopped : []).map(mapTask);
-        if (!(isAppendS && tab === 'stopped')) return mapped;
-        const seen = new Set(prev.map(t => t.gid));
-        return [...prev, ...mapped.filter(t => !seen.has(t.gid))];
-      });
-      // 返回空数组说明没有更多可加载
-      setCanLoadMoreW((Array.isArray(waiting) ? waiting : []).length > 0);
-      setCanLoadMoreS((Array.isArray(stopped) ? stopped : []).length > 0);
-      const dl = parseInt(stat?.downloadSpeed || '0');
-      const ul = parseInt(stat?.uploadSpeed || '0');
+      const activeArr = Array.isArray(active) ? active : [];
+      const waitingArr = Array.isArray(waiting) ? waiting : [];
+      const stoppedArr = Array.isArray(stopped) ? stopped : [];
+      setActiveTask(activeArr.map(mapTask));
+      setWaitingTask(waitingArr.map(mapTask));
+      setStoppedTask(stoppedArr.map(mapTask));
+      setCanLoadMoreW(waitingArr.length >= wLimit);
+      setCanLoadMoreS(stoppedArr.length >= sLimit);
+      const dl = parseInt(stat?.downloadSpeed || '0', 10);
+      const ul = parseInt(stat?.uploadSpeed || '0', 10);
       setStats({
         dlSpeed: formatBytes(dl) + '/s', ulSpeed: formatBytes(ul) + '/s',
-        active: (Array.isArray(active) ? active : []).filter((t: any) => t.status === 'active').length,
-        waiting: (Array.isArray(waiting) ? waiting : []).length,
-        stopped: (Array.isArray(stopped) ? stopped : []).length,
+        active: activeArr.filter((t: any) => t.status === 'active').length,
+        waiting: parseInt(stat?.numWaiting || String(waitingArr.length), 10),
+        stopped: parseInt(stat?.numStoppedTotal || stat?.numStopped || String(stoppedArr.length), 10),
       });
       speedBuf.current.push({ dlSpeed: dl, ulSpeed: ul, tick: Date.now() });
       if (speedBuf.current.length > 60) speedBuf.current.shift();
@@ -258,7 +247,7 @@ export default function Aria2Monitor({ service, conn }: Props) {
         setErrorMsg('与 Aria2 连接丢失，请检查网络或服务状态后重试');
       }
     }
-  }, [connId, waitingOffset, stoppedOffset, tab]);
+  }, [connId, waitingLimit, stoppedLimit]);
 
   useEffect(() => {
     if (state !== 'connected') return;
@@ -355,21 +344,24 @@ export default function Aria2Monitor({ service, conn }: Props) {
 
   if (state === 'needSecret') {
     return (
-      <Card className="bg-white/90 dark:bg-content1/90 shadow-sm border border-gray-100 dark:border-gray-800" radius="lg">
-        <CardHeader className="pb-0"><p className="text-base font-semibold text-primary-900 dark:text-white">Aria2 需要 RPC Secret</p></CardHeader>
-        <CardBody className="pt-3">
-          <div className="flex gap-2">
-            <Input size="sm" placeholder="RPC Secret (--rpc-secret 的值)" value={secret}
-              onChange={e => setSecret(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') handleSetSecret(); }}
-              className="w-64" />
-            <Button size="sm" color="primary" isDisabled={secretLoading || !secret.trim()} onPress={handleSetSecret}>
-              {secretLoading ? <Spinner size="sm" color="white" /> : '确认'}
-            </Button>
-            <Button size="sm" variant="flat" onPress={() => setShowConnModal(true)}>手动配置</Button>
-          </div>
-        </CardBody>
-      </Card>
+      <>
+        <Card className="bg-white/90 dark:bg-content1/90 shadow-sm border border-gray-100 dark:border-gray-800" radius="lg">
+          <CardHeader className="pb-0"><p className="text-base font-semibold text-primary-900 dark:text-white">Aria2 需要 RPC Secret</p></CardHeader>
+          <CardBody className="pt-3">
+            <div className="flex gap-2">
+              <Input size="sm" placeholder="RPC Secret (--rpc-secret 的值)" value={secret}
+                onChange={e => setSecret(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter') handleSetSecret(); }}
+                className="w-64" />
+              <Button size="sm" color="primary" isDisabled={secretLoading || !secret.trim()} onPress={handleSetSecret}>
+                {secretLoading ? <Spinner size="sm" color="white" /> : '确认'}
+              </Button>
+              <Button size="sm" variant="flat" onPress={() => setShowConnModal(true)}>手动配置</Button>
+            </div>
+          </CardBody>
+        </Card>
+        <ConnectionModal isOpen={showConnModal} editing={connRecord} onClose={() => setShowConnModal(false)} onSaved={connect} />
+      </>
     );
   }
 
@@ -434,7 +426,7 @@ export default function Aria2Monitor({ service, conn }: Props) {
         {sessionInfo && (
           <div className="flex items-center gap-3 text-xs text-gray-400">
             <span>会话: <span className="font-mono text-gray-600">{sessionInfo.sessionId?.slice(0, 12)}</span></span>
-            <span onClick={async () => { await saveSession(connId!); toast.success('已保存'); }} className="cursor-pointer hover:text-primary-500">💾 保存</span>
+            <span onClick={async () => { try { await saveSession(connId!); toast.success('已保存'); } catch { toast.error('保存会话失败'); } }} className="cursor-pointer hover:text-primary-500">💾 保存</span>
           </div>
         )}
 
@@ -445,7 +437,7 @@ export default function Aria2Monitor({ service, conn }: Props) {
 
         {/* Toolbar */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <Tabs selectedKey={tab} onSelectionChange={k => { setTab(String(k)); setSelectedGids(new Set()); setWaitingOffset(0); setStoppedOffset(0); }} variant="underlined" color="primary" size="sm">
+          <Tabs selectedKey={tab} onSelectionChange={k => { setTab(String(k)); setSelectedGids(new Set()); setWaitingLimit(1000); setStoppedLimit(1000); }} variant="underlined" color="primary" size="sm">
             <Tab key="active" title={`活跃 (${activeTask.length})`} />
             <Tab key="waiting" title={`等待 (${waitingTask.length})`} />
             <Tab key="stopped" title={`已停止 (${stoppedTask.length})`} />
@@ -487,13 +479,13 @@ export default function Aria2Monitor({ service, conn }: Props) {
             <DropdownTrigger>
               <Button size="sm" variant="flat" startContent={<Pause size={12} />}>暂停全部</Button>
             </DropdownTrigger>
-            <DropdownMenu aria-label="暂停全部" onAction={(key) => { (key === 'forcePauseAll' ? forcePauseAll(connId!) : pauseAll(connId!)).then(() => loadTasks()); }}>
+            <DropdownMenu aria-label="暂停全部" onAction={async (key) => { try { if (key === 'forcePauseAll') await forcePauseAll(connId!); else await pauseAll(connId!); loadTasks(); } catch { toast.error('暂停全部失败'); } }}>
               <DropdownItem key="pauseAll">暂停全部</DropdownItem>
               <DropdownItem key="forcePauseAll" className="text-danger">强制暂停全部</DropdownItem>
             </DropdownMenu>
           </Dropdown>
-          <Button size="sm" variant="flat" onPress={async () => { await unpauseAll(connId!); loadTasks(); }} startContent={<Play size={12} />}>恢复全部</Button>
-          <Button size="sm" variant="flat" color="danger" onPress={async () => { await purgeDownloadResult(connId!); loadTasks(); }} startContent={<Trash2 size={12} />}>清理已完成</Button>
+          <Button size="sm" variant="flat" onPress={async () => { try { await unpauseAll(connId!); loadTasks(); } catch { toast.error('恢复全部失败'); } }} startContent={<Play size={12} />}>恢复全部</Button>
+          <Button size="sm" variant="flat" color="danger" onPress={async () => { try { await purgeDownloadResult(connId!); loadTasks(); } catch { toast.error('清理失败'); } }} startContent={<Trash2 size={12} />}>清理已完成</Button>
           <Dropdown>
             <DropdownTrigger>
               <Button size="sm" variant="flat" color="danger" startContent={<AlertTriangle size={12} />}>关闭Aria2</Button>
@@ -608,8 +600,8 @@ export default function Aria2Monitor({ service, conn }: Props) {
             {tab !== 'active' && filtered.length > 0 && (tab === 'waiting' ? canLoadMoreW : canLoadMoreS) && (
               <div className="py-3 text-center">
                 <Button size="sm" variant="flat" isDisabled={tab === 'waiting' ? !canLoadMoreW : !canLoadMoreS} onPress={() => {
-                  if (tab === 'waiting') { const o = waitingOffset + 1000; setWaitingOffset(o); loadTasks({ waitingOffset: o }); }
-                  else { const o = stoppedOffset + 1000; setStoppedOffset(o); loadTasks({ stoppedOffset: o }); }
+                  if (tab === 'waiting') { const next = waitingLimit + 1000; setWaitingLimit(next); loadTasks({ waitingLimit: next }); }
+                  else { const next = stoppedLimit + 1000; setStoppedLimit(next); loadTasks({ stoppedLimit: next }); }
                 }}>
                   加载更多
                 </Button>

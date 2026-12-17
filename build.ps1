@@ -8,8 +8,19 @@ $OutputExe = Join-Path $OutputDir "scanner.exe"
 
 Write-Host "=== Lantern - Go Scanner Builder ===" -ForegroundColor Cyan
 
-# Check Go
-$goCmd = Get-Command go -ErrorAction SilentlyContinue
+if (-not (Test-Path $ScannerDir)) {
+    Write-Host "ERROR: Scanner directory not found at $ScannerDir" -ForegroundColor Red
+    exit 1
+}
+
+# Check Go (support GO_EXE env override)
+$goCmd = $null
+if ($env:GO_EXE -and (Test-Path $env:GO_EXE)) {
+    $goCmd = $env:GO_EXE
+} else {
+    $found = Get-Command go -ErrorAction SilentlyContinue
+    if ($found) { $goCmd = $found.Source }
+}
 if (-not $goCmd) {
     $goPaths = @(
         "$env:ProgramFiles\Go\bin\go.exe",
@@ -18,23 +29,25 @@ if (-not $goCmd) {
     )
     $goCmd = $goPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $goCmd) {
-        Write-Host "ERROR: Go not found. Install from https://go.dev/dl/" -ForegroundColor Red
+        Write-Host "ERROR: Go not found. Install from https://go.dev/dl/ or set GO_EXE" -ForegroundColor Red
         exit 1
     }
 }
 
 Write-Host "Go: $(& $goCmd version)" -ForegroundColor Green
 
-# Set Go proxy for China
 $env:GOPROXY = "https://goproxy.cn,direct"
 $env:CGO_ENABLED = "0"
 
-# Build
 Write-Host "Building scanner.exe..." -ForegroundColor Yellow
 Push-Location $ScannerDir
 try {
-    & $goCmd mod tidy 2>&1 | Out-Null
-    & $goCmd build -ldflags "-s -w" -o scanner.exe . 2>&1
+    & $goCmd mod tidy
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "ERROR: go mod tidy failed" -ForegroundColor Red
+        exit 1
+    }
+    & $goCmd build -buildvcs=false -ldflags "-s -w" -o scanner.exe .
     if ($LASTEXITCODE -ne 0) {
         Write-Host "ERROR: Build failed" -ForegroundColor Red
         exit 1
@@ -43,7 +56,6 @@ try {
     Pop-Location
 }
 
-# Copy to backend/bin
 if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 }

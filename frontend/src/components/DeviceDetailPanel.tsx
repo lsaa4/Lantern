@@ -85,9 +85,10 @@ interface Props {
   deviceId: number | null;
   isOpen: boolean;
   onClose: () => void;
+  onChanged?: () => void;
 }
 
-export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) {
+export default function DeviceDetailPanel({ deviceId, isOpen, onClose, onChanged }: Props) {
   const [detail, setDetail] = useState<DeviceDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [scanningPorts, setScanningPorts] = useState(false);
@@ -101,13 +102,25 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
   const [showCamera, setShowCamera] = useState(false);
 
   useEffect(() => {
-    if (deviceId && isOpen) {
-      setLoading(true);
-      api.get(`/devices/${deviceId}/detail`)
-        .then(({ data }) => { setDetail(data.device); })
-        .catch(() => { toast.error('加载设备详情失败'); })
-        .finally(() => setLoading(false));
+    setTab('basic');
+    setIdentifyVendor('');
+    setIdentifyName('');
+    setShowCustomVendor(false);
+    setEditingNote(false);
+    setNoteText('');
+    setShowCamera(false);
+    if (!deviceId || !isOpen) {
+      setDetail(null);
+      return;
     }
+    let cancelled = false;
+    setDetail(null);
+    setLoading(true);
+    api.get(`/devices/${deviceId}/detail`)
+      .then(({ data }) => { if (!cancelled) setDetail(data.device); })
+      .catch(() => { if (!cancelled) toast.error('加载设备详情失败'); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [deviceId, isOpen]);
 
   const handleScanPorts = async () => {
@@ -139,6 +152,7 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
       toast.success('已识别');
       const { data } = await api.get(`/devices/${deviceId}/detail`);
       setDetail(data.device);
+      onChanged?.();
     } catch { toast.error('识别失败'); }
   };
 
@@ -148,11 +162,12 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
     try {
       await api.delete(`/devices/${deviceId}`);
       toast.success('已删除');
+      onChanged?.();
       onClose();
     } catch { toast.error('删除失败'); }
   };
 
-  if (!isOpen || !detail) return null;
+  if (!isOpen) return null;
 
   const tabs = [
     { key: 'basic', icon: <Info size={14} />, label: '基本信息' },
@@ -240,12 +255,12 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
                         ? detail.tags.filter(Boolean).map((tag: string, i: number) => (<Chip key={i} size="sm" variant="flat" color="secondary">{tag}</Chip>))
                         : <span className="text-xs text-gray-400">无标签</span>}
                     </div>
-                    <p className="text-xs text-gray-500">
+                    <div className="text-xs text-gray-500">
                       {editingNote ? (
                         <div className="flex gap-2 items-center">
                           <Input size="sm" value={noteText} onChange={e => setNoteText(e.target.value)} className="flex-1" />
                           <Button size="sm" isIconOnly color="success" variant="flat" onPress={async () => {
-                            try { await updateDevice(detail.id, { notes: noteText }); setDetail({ ...detail, notes: noteText }); setEditingNote(false); toast.success('已保存'); }
+                            try { await updateDevice(detail.id, { notes: noteText }); setDetail({ ...detail, notes: noteText }); setEditingNote(false); toast.success('已保存'); onChanged?.(); }
                             catch { toast.error('保存失败'); }
                           }}><Save size={14} /></Button>
                           <Button size="sm" isIconOnly variant="light" onPress={() => setEditingNote(false)}><Trash2 size={14} /></Button>
@@ -256,7 +271,7 @@ export default function DeviceDetailPanel({ deviceId, isOpen, onClose }: Props) 
                           <Button size="sm" isIconOnly variant="light" onPress={() => { setNoteText(detail.notes || ''); setEditingNote(true); }}><Pencil size={12} /></Button>
                         </div>
                       )}
-                    </p>
+                    </div>
                   </div>
 
                   <div className="flex gap-2 flex-wrap">

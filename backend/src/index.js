@@ -8,7 +8,8 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { scanLAN, startScheduledScan, stopScheduledScan } from './discover.js';
 import { initDb, saveDbNow } from './db.js';
-import { authMiddleware, storageAuthMiddleware, issueToken, getAuthKey, getStorageKey, generateWinNASKey, generateStorageKey, checkLoginRateLimit, recordLoginFailure, resetLoginRateLimit, TOKEN_DURATION_MS } from './auth.js';
+import { authMiddleware, storageAuthMiddleware, issueToken, getAuthKey, getStorageKey, generateWinNASKey, generateStorageKey, checkLoginRateLimit, recordLoginFailure, resetLoginRateLimit, safeEqual, TOKEN_DURATION_MS } from './auth.js';
+import { registerSettingsChangeHook } from './settings.js';
 import devicesRouter from './routes/devices.js';
 import settingsRouter from './routes/settings.js';
 import servicesRouter from './routes/services.js';
@@ -19,7 +20,7 @@ import localDeviceRouter from './routes/local-device.js';
 import aria2Router from './routes/aria2.js';
 import mediaRouter from './routes/media.js';
 import mikanRouter from './routes/mikan.js';
-import { attachTerminal } from './routes/terminal.js';
+import { attachTerminal, closeAllTerminalSessions } from './routes/terminal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOG_DIR = join(__dirname, '..', 'data', 'logs');
@@ -57,27 +58,32 @@ process.on('unhandledRejection', (reason) => {
 
 const app = express();
 // PORT 仅接受合法端口号，防止环境变量被注入进 shell 命令
+const isDevFlag = process.argv.includes('--dev');
 const rawPort = parseInt(process.env.PORT, 10);
-const PORT = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5173;
+const PORT = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : (isDevFlag ? 3001 : 5173);
+
+const PROJECT_ROOT_LOWER = join(__dirname, '..', '..').toLowerCase();
 
 try {
   if (process.platform === 'win32') {
-    const result = execSync(`netstat -ano | findstr /c:":${PORT} " | findstr LISTENING`, { encoding: 'utf8', timeout: 3000 });
+    const result = execSync(`netstat -ano | findstr /c:":${PORT} " | findstr LISTENING`, { encoding: 'utf8', timeout: 3000, windowsHide: true });
     const lines = result.trim().split('\n').filter(Boolean);
     for (const line of lines) {
       const parts = line.trim().split(/\s+/);
       const pid = parts[parts.length - 1];
-      if (pid && pid !== '0') {
-        // 仅当占用进程是本应用（命令行含 backend/index.js 或 lantern）时才强杀，避免误杀无关进程
+      if (pid && /^\d+$/.test(pid) && pid !== '0' && pid !== String(process.pid)) {
         let isOurs = false;
         try {
-          const cmd = execSync(`wmic process where processid=${pid} get commandline /value`, { encoding: 'utf8', timeout: 3000 });
+          const cmd = execSync(
+            `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue).CommandLine"`,
+            { encoding: 'utf8', timeout: 3000, windowsHide: true }
+          );
           const cmdLine = (cmd || '').toLowerCase();
-          isOurs = cmdLine.includes('index.js') || cmdLine.includes('lantern') || cmdLine.includes('backend');
+          isOurs = cmdLine.includes(PROJECT_ROOT_LOWER) || (cmdLine.includes('lantern') && cmdLine.includes('index.js'));
         } catch {}
         if (isOurs) {
           try {
-            execSync(`taskkill /F /PID ${pid}`, { stdio: 'pipe', timeout: 2000 });
+            execSync(`taskkill /F /PID ${pid}`, { stdio: 'pipe', timeout: 2000, windowsHide: true });
             console.log(`  Port ${PORT} released: killed PID=${pid}`);
           } catch {}
         } else {
@@ -86,18 +92,29 @@ try {
       }
     }
   } else {
-    execSync(`lsof -ti:${PORT} | xargs kill -9 2>/dev/null`, { stdio: 'pipe', timeout: 3000 });
+    // Only check LISTEN sockets and verify process belongs to this Lantern instance
+    const pidsOut = execSync(`lsof -tiTCP:${PORT} -sTCP:LISTEN 2>/dev/null || true`, { encoding: 'utf8', timeout: 3000 });
+    for (const pid of pidsOut.trim().split(/\s+/).filter(p => /^\d+$/.test(p) && p !== String(process.pid))) {
+      try {
+        const cmdLine = execSync(`ps -p ${pid} -o args= 2>/dev/null || true`, { encoding: 'utf8', timeout: 2000 }).toLowerCase();
+        if (cmdLine.includes(PROJECT_ROOT_LOWER) || (cmdLine.includes('lantern') && cmdLine.includes('index.js'))) {
+          process.kill(Number(pid), 'SIGTERM');
+          console.log(`  Port ${PORT} released: sent SIGTERM to PID=${pid}`);
+        }
+      } catch {}
+    }
   }
 } catch {
 }
 
 // ── CORS ─────────────────────────────────────────────────
-// 安全默认：仅允许本机回环来源（localhost:5173 / 127.0.0.1:5173），
-// 拒绝与 credentials 组合的 '*' 通配来源，防止任意网页跨域窃取密钥。
-// 局域网访问：通过 ALLOWED_ORIGINS 环境变量追加来源（逗号分隔），
-// 例如 ALLOWED_ORIGINS=http://192.168.1.5:5173,http://192.168.1.6:5173
-const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-const allowedOrigins = new Set(
+const DEFAULT_ALLOWED_ORIGINS = [
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+];
+export const allowedOrigins = new Set(
   DEFAULT_ALLOWED_ORIGINS.concat(
     (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)
   )
@@ -109,6 +126,19 @@ function originAllowed(req) {
   return allowedOrigins.has(origin);
 }
 
+function isLocalHostHeader(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  return (
+    host === `localhost:${PORT}` ||
+    host === `127.0.0.1:${PORT}` ||
+    host === `[::1]:${PORT}` ||
+    host === 'localhost:5173' ||
+    host === '127.0.0.1:5173' ||
+    host === 'localhost' ||
+    host === '127.0.0.1'
+  );
+}
+
 app.use(cors({
   origin(origin, callback) {
     if (!origin) return callback(null, true);
@@ -116,7 +146,12 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '1mb' }));
+// Skip JSON body parser on binary upload endpoint so .json uploads don't stall req.pipe()
+const jsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/smb/upload') return next();
+  return jsonParser(req, res, next);
+});
 
 function isLocalhost(req) {
   const ip = req.ip || req.socket?.remoteAddress || '';
@@ -130,17 +165,17 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
-  const rateCheck = checkLoginRateLimit(clientIp);
+  const rateCheck = checkLoginRateLimit(clientIp, 'login');
   if (!rateCheck.allowed) {
     return res.status(429).json({ error: `登录尝试次数过多，请${rateCheck.retryAfter}秒后重试`, retryAfter: rateCheck.retryAfter });
   }
 
-  if (key !== getAuthKey()) {
-    recordLoginFailure(clientIp);
+  if (!safeEqual(key, getAuthKey())) {
+    recordLoginFailure(clientIp, 'login');
     return res.status(403).json({ error: '密钥错误' });
   }
 
-  resetLoginRateLimit(clientIp);
+  resetLoginRateLimit(clientIp, 'login');
   const token = issueToken('login');
   res.json({ token, expiresIn: TOKEN_DURATION_MS });
 });
@@ -152,35 +187,35 @@ app.post('/api/auth/login-storage', (req, res) => {
   }
 
   const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
-  const rateCheck = checkLoginRateLimit(clientIp);
+  const rateCheck = checkLoginRateLimit(clientIp, 'storage');
   if (!rateCheck.allowed) {
     return res.status(429).json({ error: `尝试次数过多，请${rateCheck.retryAfter}秒后重试`, retryAfter: rateCheck.retryAfter });
   }
 
-  if (key !== getStorageKey()) {
-    recordLoginFailure(clientIp);
+  if (!safeEqual(key, getStorageKey())) {
+    recordLoginFailure(clientIp, 'storage');
     return res.status(403).json({ error: '存储密钥错误' });
   }
 
-  resetLoginRateLimit(clientIp);
+  resetLoginRateLimit(clientIp, 'storage');
   const token = issueToken('storage');
   res.json({ token, expiresIn: TOKEN_DURATION_MS });
 });
 
 app.get('/api/auth/key', (req, res) => {
-  if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!isLocalhost(req) || !isLocalHostHeader(req)) return res.status(403).json({ error: '仅限本地访问' });
   if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   res.json({ key: getAuthKey() });
 });
 
 app.get('/api/auth/storage-key', (req, res) => {
-  if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!isLocalhost(req) || !isLocalHostHeader(req)) return res.status(403).json({ error: '仅限本地访问' });
   if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   res.json({ key: getStorageKey() });
 });
 
 app.post('/api/auth/key/regenerate', (req, res) => {
-  if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!isLocalhost(req) || !isLocalHostHeader(req)) return res.status(403).json({ error: '仅限本地访问' });
   if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   const newKey = generateWinNASKey();
   printStartupInfo();
@@ -188,7 +223,7 @@ app.post('/api/auth/key/regenerate', (req, res) => {
 });
 
 app.post('/api/auth/storage-key/regenerate', (req, res) => {
-  if (!isLocalhost(req)) return res.status(403).json({ error: '仅限本地访问' });
+  if (!isLocalhost(req) || !isLocalHostHeader(req)) return res.status(403).json({ error: '仅限本地访问' });
   if (!originAllowed(req)) return res.status(403).json({ error: '来源不被允许' });
   const newKey = generateStorageKey();
   printStartupInfo();
@@ -209,7 +244,7 @@ app.use('/api/services', authMiddleware, servicesRouter);
 app.use('/api/custom-services', authMiddleware, customServicesRouter);
 app.use('/api/smb', authMiddleware, smbRouter);
 app.use('/api/local-device', localDeviceRouter);
-app.use('/api/aria2', authMiddleware, aria2Router);
+app.use('/api/aria2', aria2Router);
 app.use('/api/media', mediaRouter);
 app.use('/api/mikan', authMiddleware, mikanRouter);
 
@@ -242,6 +277,7 @@ function gracefulShutdown(signal) {
 
   try { stopScheduledScan(); } catch {}
   try { stopServicePolling(); } catch {}
+  try { closeAllTerminalSessions(); } catch {}
   try { saveDbNow(); } catch (e) { console.error('[Shutdown] DB save failed:', e.message); }
 
   if (!server) { process.exit(0); return; }
@@ -317,7 +353,13 @@ initDb().then(() => {
     socket.on('close', () => { activeConnections.delete(socket); });
   });
 
-  attachTerminal(server);
+  attachTerminal(server, allowedOrigins);
+
+  // Hot-reload scheduled timers when scan/service intervals change in Settings
+  registerSettingsChangeHook((changedKeys) => {
+    if (changedKeys.includes('scan.interval')) startScheduledScan();
+    if (changedKeys.includes('services.poll_interval')) startServicePolling();
+  });
 
   let startAttempts = 0;
   const MAX_ATTEMPTS = 10;

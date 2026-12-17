@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-蜜柑计划 RSS 订阅扫描器 v2.1 - 手动 Cookie 管理版
+蜜柑计划 RSS 订阅扫描器 v2.2 - 安全与轻量检查增强版
 """
 import re, json, sys, os, argparse, getpass
 import urllib.request, urllib.parse, urllib.error, ssl
 from html import unescape as html_unescape
 from typing import List, Dict, Optional
 
-ssl._create_default_https_context = ssl._create_unverified_context
+if os.environ.get("MIKAN_INSECURE_SSL") == "1":
+    ssl._create_default_https_context = ssl._create_unverified_context
 
 MIKAN_BASE = "https://mikanani.me"
+ALLOWED_DOWNLOAD_HOSTS = ("mikanani.me", "mikanime.tv")
+MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mikan_cookies.txt")
 OUTPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mikan_results.json")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
@@ -19,11 +22,17 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 def load_cookie_str():
     if not os.path.exists(COOKIE_FILE): return None
     try:
-        with open(COOKIE_FILE, "r") as f: return f.read().strip()
-    except: return None
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f: return f.read().strip()
+    except Exception:
+        return None
 
 def save_cookie_str(cookie_str):
-    with open(COOKIE_FILE, "w") as f: f.write(cookie_str)
+    with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+        f.write(cookie_str)
+    try:
+        os.chmod(COOKIE_FILE, 0o600)
+    except Exception:
+        pass
 
 def merge_cookies(existing, set_cookie_headers):
     """合并 Set-Cookie 头到 cookie 字符串"""
@@ -32,40 +41,55 @@ def merge_cookies(existing, set_cookie_headers):
         pair = h.split(";")[0].strip()
         if not pair or "=" not in pair: continue
         name = pair.split("=")[0]
-        # Remove existing cookie with same name
         parts = [p for p in existing.split("; ") if p and not p.startswith(name + "=")]
         parts.append(pair)
         existing = "; ".join(parts)
     return existing
 
+def is_allowed_mikan_url(url: str) -> bool:
+    try:
+        u = urllib.parse.urlparse(url)
+        if u.scheme != "https":
+            return False
+        host = (u.hostname or "").lower()
+        return any(host == h or host.endswith("." + h) for h in ALLOWED_DOWNLOAD_HOSTS)
+    except Exception:
+        return False
+
 # ═══════════════ HTTP Helpers ═══════════════
 
 class Response:
-    def __init__(self, resp):
+    def __init__(self, resp, max_bytes=None):
         self.status = resp.status
-        self.body = resp.read()
+        if max_bytes is not None:
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"响应体超过最大限制 ({max_bytes} bytes)")
+            self.body = data
+        else:
+            self.body = resp.read()
         self.headers = resp.headers
-        # Decode body
         for enc in ["utf-8", "gbk", "gb2312"]:
             try:
                 self.text = self.body.decode(enc)
                 return
-            except: pass
+            except Exception:
+                pass
         self.text = self.body.decode("utf-8", errors="replace")
 
-def http_get(url, cookie="", referer=None):
+def http_get(url, cookie="", referer=None, max_bytes=None):
     headers = {"User-Agent": UA}
     if cookie: headers["Cookie"] = cookie
     if referer: headers["Referer"] = referer
     req = urllib.request.Request(url, headers=headers)
-    return Response(urllib.request.urlopen(req, timeout=30))
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return Response(resp, max_bytes=max_bytes)
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """不跟随重定向，保留原始响应（含 Set-Cookie）"""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-# 创建不带重定向的 opener
 _no_redirect_opener = urllib.request.build_opener(NoRedirectHandler())
 
 def http_post_no_redirect(url, data, cookie="", referer=None):
@@ -76,10 +100,9 @@ def http_post_no_redirect(url, data, cookie="", referer=None):
     body = urllib.parse.urlencode(data).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers)
     try:
-        resp = _no_redirect_opener.open(req, timeout=30)
-        return Response(resp)
+        with _no_redirect_opener.open(req, timeout=30) as resp:
+            return Response(resp)
     except urllib.error.HTTPError as e:
-        # 302 is expected on successful login
         r = Response.__new__(Response)
         r.status = e.code
         r.body = e.read()
@@ -106,53 +129,63 @@ def login_mikan(username, password, silent=False):
         else: print(msg, file=sys.stderr)
         return (None, msg)
     csrf = m.group(1)
-    
-    # Collect initial cookies
+
     jar = merge_cookies("", resp.headers.get_all("Set-Cookie") or [])
-    
+
     if not silent: print("[2/3] 登录中...")
-    resp = http_post_no_redirect(f"{MIKAN_BASE}/Account/Login", {
-        "UserName": username, "Password": password,
-        "RememberMe": "true", "__RequestVerificationToken": csrf,
-    }, cookie=jar, referer=f"{MIKAN_BASE}/Account/Login")
-    
+    try:
+        resp = http_post_no_redirect(f"{MIKAN_BASE}/Account/Login", {
+            "UserName": username, "Password": password,
+            "RememberMe": "true", "__RequestVerificationToken": csrf,
+        }, cookie=jar, referer=f"{MIKAN_BASE}/Account/Login")
+    except Exception as e:
+        msg = f"登录请求失败: {e}"
+        if not silent: print(f"❌ {msg}")
+        else: print(msg, file=sys.stderr)
+        return (None, msg)
+
     if not silent:
         print(f"   Status: {resp.status}")
         new_cookies = resp.headers.get_all("Set-Cookie") or []
         print(f"   Set-Cookie count: {len(new_cookies)}")
-        for c in new_cookies:
-            print(f"     {c[:80]}...")
-    
+
     jar = merge_cookies(jar, resp.headers.get_all("Set-Cookie") or [])
-    
-    # Check for login failure (200 with login form = failed, 302 = success)
+
     if resp.status == 200 and ("loginForm" in resp.text or "用户名或密码" in resp.text):
         msg = "用户名或密码错误"
         if not silent: print(f"❌ {msg}")
         else: print(msg, file=sys.stderr)
         return (None, msg)
-    
-    # If we got neither 302 nor a 200 with login form, something unexpected happened
+
     if resp.status not in (301, 302, 303, 307, 308):
         msg = f"登录返回异常状态码 {resp.status}，可能是网站验证页面"
         if not silent: print(f"⚠ {msg}")
         else: print(msg, file=sys.stderr)
-    
+
     if not silent: print("[3/3] 验证登录...")
-    resp = http_get(f"{MIKAN_BASE}/Home/MyBangumi", cookie=jar)
-    if not silent: print(f"   Status: {resp.status}, Size: {len(resp.text)}")
-    if not silent: print(f"   Has subscribe elements: {'js-subscribe_bangumi' in resp.text}")
-    if not silent: print(f"   Sent cookie: {jar[:100]}...")
+    try:
+        resp = http_get(f"{MIKAN_BASE}/Home/MyBangumi", cookie=jar)
+    except Exception as e:
+        msg = f"验证登录失败: {e}"
+        if not silent: print(f"❌ {msg}")
+        else: print(msg, file=sys.stderr)
+        return (None, msg)
+
+    if not silent:
+        print(f"   Status: {resp.status}, Size: {len(resp.text)}")
+        print(f"   Has subscribe elements: {'js-subscribe_bangumi' in resp.text}")
+        tm = re.search(r'<title>([^<]+)</title>', resp.text, re.I)
+        print(f"   Page title: {tm.group(1) if tm else 'none'}")
+
     unescaped = html_unescape(resp.text)
-    if not silent: print(f"   Page title: {re.search(r'<title>([^<]+)</title>', resp.text).group(1) if '<title>' in resp.text else 'none'}")
     if "我的番组" not in unescaped:
         msg = "登录验证失败，Cookie 无效"
         if not silent: print(f"❌ {msg}")
         else: print(msg, file=sys.stderr)
         return (None, msg)
-    
+
     save_cookie_str(jar)
-    if not silent: print(f"✅ 登录成功")
+    if not silent: print("✅ 登录成功")
     return (jar, None)
 
 
@@ -161,7 +194,10 @@ def login_mikan(username, password, silent=False):
 def scrape_subscriptions(cookie, silent=False):
     if not silent: print("获取订阅列表...")
     resp = http_get(f"{MIKAN_BASE}/Home/MyBangumi", cookie=cookie)
-    
+    unescaped = html_unescape(resp.text)
+    if "我的番组" not in unescaped:
+        return None  # Cookie invalid / expired
+
     subs = []
     seen = set()
     for tag in re.finditer(r'<[^>]*js-subscribe_bangumi[^>]*>', resp.text):
@@ -171,12 +207,12 @@ def scrape_subscriptions(cookie, silent=False):
         bangumi_id = int(bid_m.group(1))
         sg_m = re.search(r'data-subtitlegroupid="(\d*)"', tag_str)
         subgroup_id = int(sg_m.group(1)) if sg_m and sg_m.group(1) else 0
-        
+
         key = (bangumi_id, subgroup_id)
         if key not in seen:
             seen.add(key)
             subs.append({"bangumiId": bangumi_id, "subgroupId": subgroup_id})
-    
+
     if not silent: print(f"  找到 {len(subs)} 个订阅")
     return subs
 
@@ -190,24 +226,28 @@ def parse_rss(xml):
         title = re_tag(block, 'title')
         enc_url = re_attr(block, 'enclosure', 'url')
         enc_len = re_attr(block, 'enclosure', 'length')
-        
+
         pub_date = re_tag(block, 'pubDate')
         if not pub_date:
             tm = re.search(r'<torrent[^>]*>([\s\S]*?)</torrent>', block)
             if tm: pub_date = re_tag(tm.group(1), 'pubDate')
-        
+
         if title and enc_url:
-            size_bytes = int(enc_len) if enc_len else 0
+            try:
+                size_bytes = int(enc_len) if enc_len else 0
+            except (ValueError, TypeError):
+                size_bytes = 0
+            clean_title = html_unescape(title)
             items.append({
-                "title": html_unescape(title),
-                "torrentUrl": enc_url,
+                "title": clean_title,
+                "torrentUrl": html_unescape(enc_url),
                 "size": fmt_bytes(size_bytes),
                 "sizeBytes": size_bytes,
                 "pubDate": pub_date or "",
-                "anime": normalize_anime_key(title),
-                "subgroup": extract_subgroup(title),
-                "displayName": display_anime_name(title),
-                "episode": extract_episode(title),
+                "anime": normalize_anime_key(clean_title),
+                "subgroup": extract_subgroup(clean_title),
+                "displayName": display_anime_name(clean_title),
+                "episode": extract_episode(clean_title),
             })
     return items
 
@@ -248,21 +288,26 @@ def display_anime_name(title):
     return re.sub(r'\s+', ' ', n).strip() or title
 
 def extract_subgroup(title):
-    m = re.match(r'^[【\[]([^】\]\]]*)[】\]\]]', title)
+    m = re.match(r'^[【\[]([^】\]]*)[】\]]', title)
     return m.group(1) if m else "其他"
 
 def extract_episode(title):
-    m = re.search(r'[\[【\s](\d{1,3})(?:v\d+)?[\]\]\s]', title)
+    m = re.search(r'[\[【\s](\d{1,3})(?:v\d+)?[\]】\s]', title)
     return int(m.group(1)) if m else 0
 
 
 # ═══════════════ Main ═══════════════
 
 def fetch_all(cookie, silent=False):
-    subs = scrape_subscriptions(cookie, silent=silent)
+    try:
+        subs = scrape_subscriptions(cookie, silent=silent)
+    except Exception as e:
+        return {"error": f"获取订阅失败: {e}", "items": [], "animes": [], "subscriptions": 0, "total": 0}
+    if subs is None:
+        return {"error": "登录已过期，请重新登录", "items": [], "animes": [], "subscriptions": 0, "total": 0}
     if not subs:
         return {"error": "未找到已订阅番剧", "items": [], "animes": [], "subscriptions": 0, "total": 0}
-    
+
     all_items = []
     errors = []
     for i, sub in enumerate(subs):
@@ -277,8 +322,7 @@ def fetch_all(cookie, silent=False):
         except Exception as e:
             errors.append(f"bangumiId={bid}: {e}")
             if not silent: print(f"❌ {e}")
-    
-    # Group by anime
+
     animes = {}
     order = []
     for it in all_items:
@@ -291,11 +335,11 @@ def fetch_all(cookie, silent=False):
         if grp not in animes[key]["groups"]:
             animes[key]["groups"][grp] = []
         animes[key]["groups"][grp].append(it)
-    
+
     for a in animes.values():
         for g in a["groups"].values():
             g.sort(key=lambda x: x["pubDate"], reverse=True)
-    
+
     result = {
         "items": all_items,
         "animes": [animes[k] for k in order],
@@ -303,10 +347,13 @@ def fetch_all(cookie, silent=False):
         "subscriptions": len(subs),
         "errors": errors if errors else None,
     }
-    
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
-    
+
+    try:
+        with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
     return result
 
 
@@ -326,42 +373,75 @@ def print_summary(result):
         print()
 
 
+def read_credentials_from_stdin():
+    raw = sys.stdin.read()
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            return str(obj.get("username") or "").strip(), str(obj.get("password") or "")
+        except Exception:
+            pass
+    lines = raw.splitlines()
+    username = lines[0].strip() if len(lines) >= 1 else ""
+    password = lines[1].rstrip("\r\n") if len(lines) >= 2 else ""
+    return username, password
+
+
 def main():
     parser = argparse.ArgumentParser(description="蜜柑计划 RSS 扫描器")
     parser.add_argument("--login", action="store_true", help="强制重新登录")
     parser.add_argument("--cookie", action="store_true", help="使用已保存的 cookie")
+    parser.add_argument("--check", action="store_true", help="仅检查登录状态和订阅数量，不拉取 RSS")
     parser.add_argument("--json", action="store_true", help="静默模式，仅输出 JSON")
     parser.add_argument("--download", action="store_true", help="下载模式：从 stdin 读取 URL，输出 base64 编码的 torrent 数据")
     args = parser.parse_args()
-    
-    # ── Download mode: fetch a torrent via Python's HTTP stack ──
+
+    # ── Download mode ──
     if args.download:
         import base64
         url = sys.stdin.readline().strip()
         if not url:
-            r = {"error": "未提供下载 URL"}
-            print(json.dumps(r, ensure_ascii=False))
+            print(json.dumps({"error": "未提供下载 URL"}, ensure_ascii=False))
+            return
+        if not is_allowed_mikan_url(url):
+            print(json.dumps({"error": "仅允许从蜜柑计划官方域名下载种子"}, ensure_ascii=False))
             return
         cookie = load_cookie_str()
         try:
-            resp = http_get(url, cookie=cookie or "")
+            resp = http_get(url, cookie=cookie or "", max_bytes=MAX_DOWNLOAD_BYTES)
             b64 = base64.b64encode(resp.body).decode("ascii")
             print(json.dumps({"data": b64, "size": len(resp.body)}, ensure_ascii=False))
         except Exception as e:
             print(json.dumps({"error": f"下载失败: {e}"}, ensure_ascii=False))
         return
-    
+
+    # ── Lightweight login/subscription check mode ──
+    if args.check:
+        cookie = load_cookie_str()
+        if not cookie:
+            print(json.dumps({"loggedIn": False, "subscriptions": 0, "error": "未登录"}, ensure_ascii=False))
+            return
+        try:
+            subs = scrape_subscriptions(cookie, silent=True)
+            if subs is None:
+                print(json.dumps({"loggedIn": False, "subscriptions": 0, "error": "Cookie 已过期"}, ensure_ascii=False))
+            else:
+                print(json.dumps({"loggedIn": True, "subscriptions": len(subs)}, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"loggedIn": False, "subscriptions": 0, "error": str(e)}, ensure_ascii=False))
+        return
+
     cookie = None
-    
+
     if not args.login:
         cookie = load_cookie_str()
         if cookie and not args.json: print("📦 使用已保存的 Cookie")
         elif not cookie and not args.json: print("📦 未找到 Cookie，需要登录")
-    
+
     if args.login or cookie is None:
         if args.json:
-            username = sys.stdin.readline().strip()
-            password = sys.stdin.readline().strip()
+            username, password = read_credentials_from_stdin()
         else:
             print("\n🔑 登录蜜柑计划")
             username = input("用户名: ").strip()
@@ -377,9 +457,9 @@ def main():
             if args.json: print(json.dumps(r, ensure_ascii=False))
             else: print(f"❌ {err}")
             return
-    
+
     result = fetch_all(cookie, silent=args.json)
-    
+
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

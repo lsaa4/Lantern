@@ -20,7 +20,8 @@ interface Props {
   onClose: () => void;
 }
 
-function DetailRow({ label, value, icon }: { label: string; value: string | number; icon?: React.ReactNode }) {
+function DetailRow({ label, value, icon }: { label: string; value?: string | number | null; icon?: React.ReactNode }) {
+  if (value === undefined || value === null || value === '') return null;
   return (
     <div className="flex items-center justify-between py-2 border-b border-gray-100 dark:border-gray-800 last:border-0">
       <span className="text-xs text-gray-400 flex items-center gap-1.5">
@@ -100,7 +101,7 @@ function AlistStats({ detail }: { detail: ServiceDetail }) {
       <div className="bg-gray-50/50 dark:bg-background/50 rounded-xl p-3 space-y-0">
         <DetailRow label="版本" value={detail.version} icon={<Info size={12} />} />
         <DetailRow label="存储数量" value={detail.storages} icon={<HardDrive size={12} />} />
-        <DetailRow label="文件总数" value={(detail.totalFiles || 0).toLocaleString()} icon={<FolderOpen size={12} />} />
+        <DetailRow label="文件总数" value={detail.totalFiles != null ? Number(detail.totalFiles).toLocaleString() : undefined} icon={<FolderOpen size={12} />} />
       </div>
     </div>
   );
@@ -152,6 +153,7 @@ export default function ServiceDetailModal({ service, isOpen, onClose }: Props) 
     try {
       await api.post(`/services/${service.id}/check`);
       toast.success(t('services.checkDone') || '状态已更新');
+      loadDetail();
     } catch {
       toast.error(t('services.checkFailed') || '检查失败');
     } finally {

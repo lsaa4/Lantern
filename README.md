@@ -6,10 +6,9 @@ Lantern 是一款自托管的 Web 应用，可以自动扫描、识别并监控�
 
 ![封面图](frontend/public/favicon.jpg)
 
-> **⚠️ 目前主要支持 Windows 平台**
-> SMB 文件浏览和 WMI 监控功能依赖 Windows 特有命令，
-> Linux/macOS 上可运行后端核心和 Go 扫描器，
-> 但部分功能暂时受限。欢迎 PR！
+> **💡 平台支持说明**
+> - **Windows**：全功能支持（含开箱即用便携包、SMB 挂载浏览、WMI 远程监控）。
+> - **Linux / Docker**：核心功能全支持（Go/Python/原生扫描、SSH/SNMP 监控、服务集成、本地文件浏览、Web 本机终端、媒体缩略图/RTSP）；仅 WMI 与 Windows UNC SMB 浏览依赖 Windows 环境。详见 [DEPLOY_LINUX.md](DEPLOY_LINUX.md)。
 
 ## 功能特性
 
@@ -37,7 +36,7 @@ Lantern 是一款自托管的 Web 应用，可以自动扫描、识别并监控�
 
 🎬 **蜜柑 RSS** — 浏览蜜柑计划订阅的番剧种子，支持一键推送到 qBittorrent。
 
-💻 **Web 终端** — 浏览器内通过 xterm.js 实现 SSH 终端访问。
+💻 **本机 Web 终端** — 浏览器内通过 xterm.js + node-pty 访问宿主机 Shell（受独立 `STORAGE_KEY` 安全保护）。
 
 🖼️ **媒体浏览器** — SMB 共享中的图片、视频、音频文件的缩略图预览。
 
@@ -72,14 +71,29 @@ lantern/
 
 ## 下载与安装（普通用户）
 
+### Windows 便携版
 1. 前往 [Releases](https://github.com/lsaa4/Lantern/releases) 下载最新的 `lantern-portable-win-vX.Y.Z.zip`
 2. 解压到任意目录
 3. 双击 `start.bat` 启动
-4. 控制台会打印一行 `[auth] Login key: xxxxxxxx`，复制该密钥
-5. 浏览器打开 http://localhost:5173 ，粘贴密钥登录
+4. 控制台会打印登录密钥（`Login Key`）和存储密钥（`Storage Key`）
+5. 浏览器打开 http://localhost:5173 ，粘贴登录密钥即可使用
 
 > 便携包已内置 Node.js、ffmpeg、Python，无需额外安装任何依赖。
 > 如需更丰富的操作系统指纹识别，可额外安装 [Nmap](https://nmap.org/) 并加入 PATH。
+
+### Linux / Docker 部署
+支持 Docker Compose 一键部署或 Linux 原生直接运行（详见 [DEPLOY_LINUX.md](DEPLOY_LINUX.md)）：
+
+```bash
+# Docker Compose（推荐，支持 amd64 / arm64）
+docker compose up -d --build
+docker compose logs -f lantern
+
+# 或 Linux 原生运行（使用 lantern-linux-docker-vX.Y.Z.tar.gz）
+tar -xzf lantern-linux-docker-vX.Y.Z.tar.gz
+cd lantern-linux-docker
+chmod +x start.sh && ./start.sh
+```
 
 ## 快速开始（开发者）
 

@@ -44,13 +44,14 @@ func Lookup(mac string) string {
 		return ""
 	}
 
-	if IsRandom(mac) {
-		return ""
+	prefix := mac[:6]
+	// Check curated OUI table first (handles known LAA entries like 5ECACA ESP8266, 525400 QEMU/Realtek)
+	if vendor, ok := ouiMap[prefix]; ok && !strings.EqualFold(vendor, "LaaLocal") {
+		return vendor
 	}
 
-	prefix := mac[:6]
-	if vendor, ok := ouiMap[prefix]; ok {
-		return vendor
+	if IsRandom(mac) {
+		return ""
 	}
 	return ""
 }

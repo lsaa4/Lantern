@@ -1,14 +1,14 @@
 import { spawn } from 'child_process';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
 import { getSetting } from './settings.js';
+import { resolveScannerPath, killProcessTree } from './net-guard.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const SCANNER_PATH = join(__dirname, '..', 'bin', 'scanner.exe');
+const SCANNER_PATH = resolveScannerPath();
+const MAX_STDERR = 64 * 1024;
 
 function boolSetting(key, defaultVal = false) {
   try {
     const v = getSetting(key);
+    if (v === null || v === undefined) return defaultVal;
     return v === 'true' || v === true;
   } catch {
     return defaultVal;
@@ -29,48 +29,46 @@ export function runScan(options = {}) {
     args.push('--concurrency', String(options.concurrency || 200));
     args.push('--icmp-timeout', String(options.icmpTimeout || 2000));
 
-    if (boolSetting('identify.snmp', true)) {
-      args.push('--snmp');
-    }
-    if (boolSetting('identify.mdns')) {
-      args.push('--mdns');
-    }
-    if (boolSetting('identify.ssdp')) {
-      args.push('--ssdp');
-    }
-    if (boolSetting('identify.netbios')) {
-      args.push('--netbios');
-    }
-    if (boolSetting('identify.http_grab')) {
-      args.push('--http');
-    }
-    if (boolSetting('identify.portscan', true)) {
-      args.push('--portscan');
-    }
-
-    if (boolSetting('scan.ipv6')) {
-      args.push('--ipv6');
-    }
+    if (boolSetting('identify.snmp', true)) args.push('--snmp');
+    if (boolSetting('identify.mdns', false)) args.push('--mdns');
+    if (boolSetting('identify.ssdp', false)) args.push('--ssdp');
+    if (boolSetting('identify.netbios', false)) args.push('--netbios');
+    if (boolSetting('identify.http_grab', false)) args.push('--http');
+    if (boolSetting('identify.portscan', true)) args.push('--portscan');
+    if (boolSetting('scan.ipv6', false)) args.push('--ipv6');
 
     try {
       const customPorts = getSetting('scan.custom_ports');
       if (Array.isArray(customPorts) && customPorts.length > 0) {
-        const portStr = customPorts.map(p => `${p.port}:${p.service}`).join(',');
+        const portStr = customPorts
+          .filter(p => p && Number.isInteger(Number(p.port)) && Number(p.port) >= 1 && Number(p.port) <= 65535)
+          .map(p => `${p.port}:${String(p.service || 'custom').replace(/[,:]/g, '')}`)
+          .join(',');
         if (portStr) args.push('--extra-ports', portStr);
       }
     } catch {}
 
     const timeoutMs = Math.max(120000, subnets.length * 90000);
-    const proc = spawn(SCANNER_PATH, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(SCANNER_PATH, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const devices = [];
     let stderrBuf = '';
+    let settled = false;
+
+    const finish = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (err) reject(err);
+      else resolve(res);
+    };
 
     const timeoutTimer = setTimeout(() => {
-      proc.kill();
-      reject(new Error(`Scanner timeout (${timeoutMs / 1000}s)`));
+      killProcessTree(proc);
+      finish(new Error(`Scanner timeout (${timeoutMs / 1000}s)`));
     }, timeoutMs);
 
     proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
     let lineBuf = '';
     proc.stdout.on('data', (chunk) => {
       lineBuf += chunk;
@@ -88,11 +86,11 @@ export function runScan(options = {}) {
       }
     });
 
-    proc.stderr.on('data', (chunk) => { stderrBuf += chunk; });
+    proc.stderr.on('data', (chunk) => {
+      if (stderrBuf.length < MAX_STDERR) stderrBuf += chunk.slice(0, MAX_STDERR - stderrBuf.length);
+    });
 
     proc.on('close', (code) => {
-      clearTimeout(timeoutTimer);
-      // Flush remaining buffer
       if (lineBuf.trim()) {
         try {
           const evt = JSON.parse(lineBuf.trim());
@@ -100,15 +98,14 @@ export function runScan(options = {}) {
         } catch {}
       }
       if (code === 0) {
-        resolve({ devices, stderr: stderrBuf });
+        finish(null, { devices, stderr: stderrBuf });
       } else {
-        reject(new Error(`Scanner exited code ${code}: ${stderrBuf.slice(0, 200)}`));
+        finish(new Error(`Scanner exited code ${code}: ${stderrBuf.slice(0, 200)}`));
       }
     });
 
     proc.on('error', (err) => {
-      clearTimeout(timeoutTimer);
-      reject(new Error(`Scanner spawn failed: ${err.message}`));
+      finish(new Error(`Scanner spawn failed: ${err.message}`));
     });
   });
 }

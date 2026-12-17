@@ -55,8 +55,8 @@ export default function ApiDebugger({ serviceId, serviceName, apiPaths, apiMetho
   const { sidebarWidth } = useSidebar();
   const { t } = useT();
   const methods = apiMethods.length > 0 ? apiMethods : ['GET', 'POST'];
-  const [method, setMethod] = useState('GET');
-  const [path, setPath] = useState('/');
+  const [method, setMethod] = useState(methods[0] || 'GET');
+  const [path, setPath] = useState(apiPaths[0] || '/');
   const [headers, setHeaders] = useState('{\n  "Content-Type": "application/json"\n}');
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
@@ -82,7 +82,7 @@ export default function ApiDebugger({ serviceId, serviceName, apiPaths, apiMetho
       try { parsedHeaders = JSON.parse(headers); } catch {}
 
       let reqBody: any = null;
-      if (method === 'POST' && body.trim()) {
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && body.trim()) {
         try { reqBody = JSON.parse(body); } catch { reqBody = body; }
       }
 
@@ -203,7 +203,7 @@ export default function ApiDebugger({ serviceId, serviceName, apiPaths, apiMetho
               />
             </div>
 
-            {method === 'POST' && (
+            {['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && (
               <div>
                 <label className="text-[10px] text-gray-400 mb-1 block">{t('apiDebug.body')}</label>
                 <textarea

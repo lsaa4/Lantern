@@ -78,11 +78,17 @@ export default function PersonalizationDrawer({ open, onClose, lang }: Personali
     const overlay = document.getElementById('app-bg-overlay');
     if (image) {
       if (root) root.style.backgroundImage = `url("${image.replace(/"/g, '\\"')}")`;
+      if (overlay) overlay.style.opacity = String((100 - opacity) / 100);
     } else {
       if (root) root.style.backgroundImage = '';
+      if (overlay) overlay.style.opacity = '1';
     }
-    if (overlay) overlay.style.opacity = String((100 - opacity) / 100);
   };
+
+  useEffect(() => {
+    if (!open) return;
+    applyToDom(bgImage, bgOpacity);
+  }, [open, bgImage, bgOpacity]);
 
   const handleApply = async () => {
     setSaving(true);
@@ -136,7 +142,6 @@ export default function PersonalizationDrawer({ open, onClose, lang }: Personali
         initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ opacity: 0, transition: { duration: 0.15 } }}
         transition={{ type: 'spring', damping: 30, stiffness: 300 }}
         className="fixed top-0 bottom-0 right-0 z-50 w-full sm:w-[440px] bg-white dark:bg-content1 border-l border-primary-200/30 dark:border-content2 shadow-2xl flex flex-col"
-        style={{ left: `${sidebarWidth}px` }}
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-primary-200/20 dark:border-content2 shrink-0">
           <div className="flex items-center gap-2">

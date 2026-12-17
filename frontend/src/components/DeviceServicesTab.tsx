@@ -45,6 +45,7 @@ export default function DeviceServicesTab({ deviceId, deviceIp }: Props) {
   const [iframeOpen, setIframeOpen] = useState(false);
   const [iframeUrl, setIframeUrl] = useState('');
   const [iframeTitle, setIframeTitle] = useState('');
+  const [iframeServiceId, setIframeServiceId] = useState<string | undefined>(undefined);
   const [qbPanelOpen, setQbPanelOpen] = useState(false);
   const [qbService, setQbService] = useState<DiscoveredService | null>(null);
 
@@ -92,6 +93,7 @@ export default function DeviceServicesTab({ deviceId, deviceIp }: Props) {
   const openIframe = (svc: DiscoveredService) => {
     setIframeUrl(svc.url);
     setIframeTitle(svc.service_name);
+    setIframeServiceId(svc.service_id);
     setIframeOpen(true);
   };
 
@@ -199,6 +201,7 @@ export default function DeviceServicesTab({ deviceId, deviceIp }: Props) {
         isOpen={iframeOpen}
         url={iframeUrl}
         title={iframeTitle}
+        serviceId={iframeServiceId}
         onClose={() => setIframeOpen(false)}
       />
 

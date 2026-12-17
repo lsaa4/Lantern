@@ -59,9 +59,7 @@ function isText(file: SmbFile): boolean {
 
 function getSmbReadUrl(smbPath: string, mountId: string): string {
   const token = localStorage.getItem('lantern_auth_token') || '';
-  const url = `/api/smb/read?path=${encodeURIComponent(smbPath)}&mountId=${encodeURIComponent(mountId)}&token=${encodeURIComponent(token)}`;
-  console.log('[SMB Player] URL:', url);
-  return url;
+  return `/api/smb/read?path=${encodeURIComponent(smbPath)}&mountId=${encodeURIComponent(mountId)}&token=${encodeURIComponent(token)}`;
 }
 
 const VIDEO_MIME_TYPES: Record<string, string> = {
@@ -107,6 +105,7 @@ function VideoPlayer({ file, smbPath, mountId, onClose }: { file: SmbFile; smbPa
 function AudioPlayer({ file, smbPath, mountId, onClose }: { file: SmbFile; smbPath: string; mountId: string; onClose: () => void }) {
   const audioUrl = getSmbReadUrl(smbPath, mountId);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => { setError(null); }, [audioUrl]);
   return (
     <motion.div
       initial={{ opacity: 0, y: 50 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 50 }}
@@ -121,13 +120,11 @@ function AudioPlayer({ file, smbPath, mountId, onClose }: { file: SmbFile; smbPa
             <button onClick={() => { setError(null); }} className="ml-1 underline">重试</button>
           </p>
         ) : (
-          <audio controls autoPlay className="w-full mt-1" style={{ height: 32 }}
+          <audio key={audioUrl} src={audioUrl} controls autoPlay className="w-full mt-1" style={{ height: 32 }}
             onError={(e) => {
               const a = e.currentTarget;
               setError(`播放失败 (${a.error?.code || '未知'})`);
-            }}>
-            <source src={audioUrl} />
-          </audio>
+            }} />
         )}
       </div>
       <button onClick={onClose} className="p-1 hover:bg-gray-100 dark:hover:bg-gray-800 rounded"><X size={16} /></button>
@@ -171,9 +168,49 @@ function TextEditor({ file, smbPath, mountId, onClose, onSave }: {
   const [fileSizeBytes, setFileSize] = useState<number | null>(null);
   const [showLargeFilePrompt, setShowLargeFilePrompt] = useState(false);
 
+  const abortRef = useRef<AbortController | null>(null);
+
+  const fetchContent = (rangeEnd?: number) => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const token = localStorage.getItem('lantern_auth_token') || '';
+    setLoading(true);
+    setError('');
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (rangeEnd !== undefined) headers.Range = `bytes=0-${rangeEnd}`;
+    fetch(`/api/smb/read?path=${encodeURIComponent(smbPath)}&mountId=${encodeURIComponent(mountId)}`, {
+      headers,
+      signal: ctrl.signal,
+    })
+      .then(async r => {
+        if (!r.ok && r.status !== 206) throw new Error(await r.text());
+        return r.text();
+      })
+      .then(text => {
+        if (ctrl.signal.aborted) return;
+        if (rangeEnd !== undefined || text.length > MAX_SIZE) {
+          setContent(text.slice(0, MAX_SIZE));
+          setTooLarge(true);
+        } else {
+          setContent(text);
+        }
+        setLoading(false);
+      })
+      .catch(err => {
+        if (ctrl.signal.aborted || err?.name === 'AbortError') return;
+        setError(err?.message || '读取失败');
+        setLoading(false);
+      });
+  };
+
   // Step 1: check file size via /api/smb/info before fetching content
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
+    setError('');
+    setTooLarge(false);
+    setShowLargeFilePrompt(false);
     api.get('/smb/info', { params: { path: smbPath, mountId } })
       .then(({ data }) => {
         if (cancelled) return;
@@ -190,53 +227,16 @@ function TextEditor({ file, smbPath, mountId, onClose, onSave }: {
         if (cancelled) return;
         fetchContent();
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      abortRef.current?.abort();
+    };
   }, [smbPath, mountId]);
-
-  function fetchContent() {
-    let cancelled = false;
-    const token = localStorage.getItem('lantern_auth_token') || '';
-    setLoading(true);
-    fetch(`/api/smb/read?path=${encodeURIComponent(smbPath)}&mountId=${encodeURIComponent(mountId)}&token=${encodeURIComponent(token)}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then(async r => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.text();
-      })
-      .then(text => {
-        if (!cancelled) {
-          if (text.length > MAX_SIZE && fileSizeBytes === null) {
-            setContent(text.slice(0, MAX_SIZE));
-            setTooLarge(true);
-          } else {
-            setContent(text);
-          }
-          setLoading(false);
-        }
-      })
-      .catch(err => { if (!cancelled) { setError(err.message); setLoading(false); } });
-    return () => { cancelled = true; };
-  }
 
   const handlePreviewLargeFile = () => {
     setShowLargeFilePrompt(false);
     setTooLarge(true);
-    setLoading(true);
-    let cancelled = false;
-    const token = localStorage.getItem('lantern_auth_token') || '';
-    fetch(`/api/smb/read?path=${encodeURIComponent(smbPath)}&mountId=${encodeURIComponent(mountId)}&token=${encodeURIComponent(token)}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then(async r => {
-        if (!r.ok) throw new Error(await r.text());
-        const text = await r.text();
-        if (cancelled) return;
-        setContent(text.slice(0, MAX_SIZE));
-        setLoading(false);
-      })
-      .catch(err => { if (!cancelled) { setError(err.message); setLoading(false); } });
-    return () => { cancelled = true; };
+    fetchContent(MAX_SIZE - 1);
   };
 
   const handleDownloadLargeFile = () => {
@@ -406,7 +406,7 @@ function saveConnection(cfg: { share: string; username: string; domain: string; 
 }
 
 function ConnectForm({ onConnect, compact = false }: { onConnect: (cfg: { share: string; username: string; password: string; domain: string; label: string }) => Promise<void>; compact?: boolean }) {
-  const savedConnections = loadSavedConnections();
+  const [savedConnections, setSavedConnections] = useState(() => loadSavedConnections());
   const [share, setShare] = useState(savedConnections[0]?.share || '');
   const [username, setUsername] = useState(savedConnections[0]?.username || '');
   const [password, setPassword] = useState('');
@@ -428,6 +428,7 @@ function ConnectForm({ onConnect, compact = false }: { onConnect: (cfg: { share:
     try {
       await onConnect({ share: share.trim(), username: username.trim(), password, domain: domain.trim(), label: label.trim() });
       saveConnection({ share: share.trim(), username: username.trim(), domain: domain.trim(), label: label.trim() });
+      setSavedConnections(loadSavedConnections());
     } catch (err: any) {
       setError(err?.response?.data?.error || err.message || '连接失败');
     } finally { setLoading(false); }
@@ -458,7 +459,7 @@ function ConnectForm({ onConnect, compact = false }: { onConnect: (cfg: { share:
               ))}
               <button onClick={() => {
                 localStorage.removeItem(SMB_SAVED_KEY);
-                window.location.reload();
+                setSavedConnections([]);
               }} className="text-[10px] px-1.5 py-0.5 rounded-full text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950 transition-colors" title="清除所有记录">
                 <X size={11} />
               </button>
@@ -761,7 +762,7 @@ export default function SmbFileManager() {
                 onClick={() => handleFileClick(f)}
                 onDoubleClick={() => f.type === 'folder' ? handleFileClick(f) : handlePlay(f)}>
                 {f.type === 'file' && isVideo(f) ? (
-                  <img src={(() => { try { return getThumbnailUrl(atob(f.id), { time: 5, width: 240, mountId: currentMountId || undefined }); } catch { return ''; } })()}
+                  <img src={getThumbnailUrl(makeSmbPath(f), { time: 5, width: 240, mountId: currentMountId || undefined })}
                     className="w-full aspect-video object-cover rounded-lg mb-1 bg-gray-100 dark:bg-gray-800"
                     alt={f.name} loading="lazy"
                     onError={e => { (e.target as HTMLImageElement).style.display = 'none'; }} />
@@ -769,7 +770,7 @@ export default function SmbFileManager() {
                 {(f.type !== 'file' || !isVideo(f)) && <div className="text-3xl mb-1">{getFileIcon(f)}</div>}
                 <div className="text-xs font-medium truncate">{f.name}</div>
                 <div className="text-[10px] text-gray-400">{f.type === 'folder' ? '' : formatSize(f.size)}</div>
-                {f.type === 'file' && isVideo(f) ? <VideoDurationLazy path={() => { try { return atob(f.id); } catch { return ''; } }} mountId={currentMountId || undefined} /> : null}
+                {f.type === 'file' && isVideo(f) ? <VideoDurationLazy path={() => makeSmbPath(f)} mountId={currentMountId || undefined} /> : null}
               </motion.div>
             ))}
           </div>

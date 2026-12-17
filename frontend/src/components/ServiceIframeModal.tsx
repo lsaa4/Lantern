@@ -36,6 +36,7 @@ export default function ServiceIframeModal({ isOpen, url, title, serviceId, onCl
     setShowFallback(false);
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
     if (isLikelyBlocked) {
+      setLoading(false);
       setShowFallback(true);
       return;
     }
@@ -123,7 +124,7 @@ export default function ServiceIframeModal({ isOpen, url, title, serviceId, onCl
             key={iframeKey}
             src={url}
             className="w-full h-full border-0"
-            sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+            sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-downloads"
             onLoad={handleLoad}
             title={title}
           />

@@ -4,11 +4,11 @@
 //   - Remote WMI (Windows, via PowerShell)
 //   - SNMP (routers, switches, NAS)
 
-import { execSync } from 'child_process';
+import { spawn } from 'child_process';
 import { Client as SSHClient } from 'ssh2';
 import { Session as SNMPSession } from 'net-snmp';
-import { existsSync, readFileSync } from 'fs';
 import { getSetting } from './settings.js';
+import { isValidHost } from './net-guard.js';
 
 // ═══════════════════════════════════════════════════════════════
 // SSH Monitor (Linux/macOS/BSD devices)
@@ -26,34 +26,42 @@ function collectViaSSH(host, port, username, password, privateKey) {
     };
     if (password) config.password = password;
     if (privateKey) {
-      // Support both raw key content and file path
-      if (privateKey.includes('-----BEGIN') && privateKey.includes('-----END')) {
+      // Only accept raw PEM key content — never read arbitrary local server paths
+      if (typeof privateKey === 'string' && privateKey.includes('-----BEGIN') && privateKey.includes('-----END')) {
         config.privateKey = privateKey;
       } else {
-        // Assume it's a file path - try to read it
-        try {
-          if (existsSync(privateKey)) {
-            config.privateKey = readFileSync(privateKey, 'utf8');
-          }
-        } catch {}
+        return reject(new Error('SSH 私钥格式无效：请直接粘贴 PEM 私钥内容'));
       }
     }
 
     const conn = new SSHClient();
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(execTimer);
+      try { conn.end(); } catch {}
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const execTimer = setTimeout(() => {
+      try { conn.destroy(); } catch {}
+      finish(new Error('SSH 采集超时'));
+    }, 30000);
 
-    // Linux/macOS: robust commands with fallbacks
+    // Linux/macOS: robust commands with fallbacks (including macOS df -k)
     const LINUX_SSH_CMD = [
-      'echo "===CPU===" && cat /proc/loadavg 2>/dev/null || echo "0.00 0.00 0.00"',
-      'echo "===MODEL===" && (cat /proc/cpuinfo | grep "model name" | head -1 2>/dev/null || cat /proc/cpuinfo | grep "Hardware" | head -1 2>/dev/null || echo ": Unknown")',
-      'echo "===CORES===" && (nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)',
+      'echo "===CPU===" && (cat /proc/loadavg 2>/dev/null || uptime | awk -F"load averages?: " \'{print $2}\' | tr "," " " || echo "0.00 0.00 0.00")',
+      'echo "===MODEL===" && (cat /proc/cpuinfo 2>/dev/null | grep "model name" | head -1 || cat /proc/cpuinfo 2>/dev/null | grep "Hardware" | head -1 || sysctl -n machdep.cpu.brand_string 2>/dev/null | sed "s/^/: /" || echo ": Unknown")',
+      'echo "===CORES===" && (nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)',
       'echo "===MEM===" && (free -b 2>/dev/null | grep Mem || cat /proc/meminfo 2>/dev/null | head -4)',
-      'echo "===DISK===" && (df -B1 --output=source,target,size,used,avail,pcent 2>/dev/null || df -B1 2>/dev/null | tail -n +2)',
-      'echo "===UPTIME===" && cat /proc/uptime 2>/dev/null || echo "0"',
+      'echo "===DISK===" && (df -B1 --output=source,target,size,used,avail,pcent 2>/dev/null | tail -n +2 || df -B1 2>/dev/null | tail -n +2 || (echo "===DISK_KB===" && df -k 2>/dev/null | tail -n +2))',
+      'echo "===UPTIME===" && (cat /proc/uptime 2>/dev/null || echo "0")',
       'echo "===HOSTNAME===" && (hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo "unknown")',
-      'echo "===OS===" && (cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | head -1 || cat /etc/*release 2>/dev/null | grep -m1 PRETTY_NAME || echo "PRETTY_NAME=\\"Linux\\"")',
+      'echo "===OS===" && (cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | head -1 || cat /etc/*release 2>/dev/null | grep -m1 PRETTY_NAME || (sw_vers -productName 2>/dev/null | sed "s/^/PRETTY_NAME=\\"/;s/$/\\"/" ) || echo "PRETTY_NAME=\\"Linux\\"")',
     ].join(' && ');
 
-    // Windows (OpenSSH default shell is cmd.exe): use PowerShell to collect
+    // Windows (OpenSSH default shell is cmd.exe or PowerShell): use PowerShell to collect
     const WINDOWS_SSH_CMD = 'powershell -NoProfile -ExecutionPolicy Bypass -Command ' +
       '"$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;' +
       '$cpu=Get-CimInstance Win32_Processor|Select-Object -First 1;$os=Get-CimInstance Win32_OperatingSystem;$boot=$os.LastBootUpTime;$up=(Get-Date)-$boot;' +
@@ -67,25 +75,25 @@ function collectViaSSH(host, port, username, password, privateKey) {
       'Write-Output \'===OS===\';Write-Output $os.Caption"';
 
     conn.on('ready', () => {
-      // Probe remote OS: Windows cmd echoes %OS% (Windows_NT), Unix prints uname
-      conn.exec('cmd /c "echo %OS%" 2>nul || uname -s 2>/dev/null', (err, stream) => {
-        if (err) { conn.end(); reject(err); return; }
+      // Probe remote OS cleanly without creating stray 'nul' files on Unix
+      conn.exec('uname -s', (err, stream) => {
+        if (err) { finish(err); return; }
         let probe = '';
         stream.on('data', (data) => { probe += data.toString(); });
         stream.stderr.on('data', (data) => { probe += data.toString(); });
         stream.on('close', () => {
-          const isWindows = probe.includes('Windows');
+          const isUnix = /\b(Linux|Darwin|FreeBSD|OpenBSD|NetBSD)\b/i.test(probe);
+          const isWindows = !isUnix;
           const cmdStr = isWindows ? WINDOWS_SSH_CMD : LINUX_SSH_CMD;
           conn.exec(cmdStr, (err2, stream2) => {
-            if (err2) { conn.end(); reject(err2); return; }
+            if (err2) { finish(err2); return; }
             let output = '';
             stream2.on('data', (data) => { output += data.toString(); });
             stream2.stderr.on('data', (data) => { output += data.toString(); });
             stream2.on('close', () => {
-              conn.end();
               try {
-                resolve(isWindows ? parseWinSSHOutput(output) : parseSSHOutput(output));
-              } catch (e) { reject(e); }
+                finish(null, isWindows ? parseWinSSHOutput(output) : parseSSHOutput(output));
+              } catch (e) { finish(e); }
             });
           });
         });
@@ -93,12 +101,11 @@ function collectViaSSH(host, port, username, password, privateKey) {
     });
     conn.on('error', (err) => {
       if (err && (err.level === 'client-authentication' || /authentication/i.test(err.message || ''))) {
-        reject(new Error(`SSH 认证失败：用户名或密码/私钥不正确（${err.message}）`));
+        finish(new Error(`SSH 认证失败：用户名或密码/私钥不正确（${err.message}）`));
       } else {
-        reject(err);
+        finish(err);
       }
     });
-    conn.on('timeout', () => { conn.end(); reject(new Error('SSH连接超时')); });
     conn.connect(config);
   });
 }
@@ -257,25 +264,27 @@ function parseSSHOutput(output) {
         }
       }
     }
-    else if (section === 'disk') {
+    else if (section === 'disk' || section === 'disk_kb') {
+      if (trimmed === '===DISK_KB===') { section = 'disk_kb'; continue; }
       const parts = trimmed.split(/\s+/);
+      const scale = section === 'disk_kb' ? 1024 : 1;
       if (parts.length >= 5) {
         let total, used, free, drive, label;
 
-        if (parts.length >= 6 && parts[0].startsWith('/')) {
-          // --output format: source, target, size, used, avail, pcent
+        // Check standard df format FIRST: /dev/sda1 12345678 2345678 10000000 20% /boot
+        if (parts[0].startsWith('/') && /^\d+$/.test(parts[1])) {
+          drive = parts[0];
+          label = parts.slice(5).join(' ') || parts[parts.length - 1];
+          total = parseInt(parts[1], 10) * scale;
+          used = parseInt(parts[2], 10) * scale;
+          free = parseInt(parts[3], 10) * scale;
+        } else if (parts.length >= 6 && parts[0].startsWith('/')) {
+          // GNU df --output format: source, target, size, used, avail, pcent
           drive = parts[0];
           label = parts[1];
-          total = parseInt(parts[2], 10);
-          used = parseInt(parts[3], 10);
-          free = parseInt(parts[4], 10);
-        } else if (parts[0].startsWith('/') && parts[1].match(/^\d+$/)) {
-          // Standard df format: /dev/sda1 12345678 2345678 10000000 20% /boot
-          drive = parts[0];
-          label = parts[parts.length - 1];
-          total = parseInt(parts[1], 10);
-          used = parseInt(parts[2], 10);
-          free = parseInt(parts[3], 10);
+          total = parseInt(parts[2], 10) * scale;
+          used = parseInt(parts[3], 10) * scale;
+          free = parseInt(parts[4], 10) * scale;
         }
 
         if (total !== undefined && !isNaN(total) && total > 0 && drive) {
@@ -332,18 +341,22 @@ function parseSSHOutput(output) {
 }
 
 // ── WMI Monitor (Windows devices, via remote PowerShell) ──
-// Password is passed via stdin to avoid appearing in process list.
-
-import { spawn } from 'child_process';
+// Host and credentials are passed via stdin to avoid process-list leakage & quote injection.
 
 function collectViaWMI(host, username, password) {
   return new Promise((resolve, reject) => {
     try {
-      const safeHost = (host || '').replace(/'/g, "''");
+      if (process.platform !== 'win32') {
+        return reject(new Error('WMI: 仅支持在 Windows 宿主机上采集远程 Windows 设备，Linux 请使用 SSH 或 SNMP'));
+      }
+      if (!isValidHost(host)) {
+        return reject(new Error('WMI: 无效的目标主机地址'));
+      }
 
       const psScript = [
         `$ErrorActionPreference='Stop'`,
-        `$hostName = '${safeHost}'`,
+        `$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8`,
+        `$hostName = [Console]::In.ReadLine()`,
         `$userName = [Console]::In.ReadLine()`,
         `$passWord = [Console]::In.ReadLine()`,
         `$cred = $null`,
@@ -364,17 +377,16 @@ function collectViaWMI(host, username, password) {
         `  }`,
         `}`,
         `$cpu = Get-CimInstance -CimSession $s Win32_Processor | Select-Object Name,NumberOfLogicalProcessors,LoadPercentage`,
-        `$mem = Get-CimInstance -CimSession $s Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory`,
+        `$osObj = Get-CimInstance -CimSession $s Win32_OperatingSystem`,
         `$disk = Get-CimInstance -CimSession $s Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,Size,FreeSpace`,
-        `$os = Get-CimInstance -CimSession $s Win32_OperatingSystem | Select-Object Caption,Version`,
-        `$uptime = Get-CimInstance -CimSession $s Win32_OperatingSystem | Select-Object LastBootUpTime`,
         `Remove-CimSession $s`,
+        `$upSec = if ($osObj.LastBootUpTime) { [int]((Get-Date) - $osObj.LastBootUpTime).TotalSeconds } else { 0 }`,
         `Write-Output '===CPU==='; $cpu | ConvertTo-Csv -NoTypeInformation`,
-        `Write-Output '===MEM==='; $mem | ConvertTo-Csv -NoTypeInformation`,
+        `Write-Output '===MEM==='; $osObj | Select-Object TotalVisibleMemorySize,FreePhysicalMemory | ConvertTo-Csv -NoTypeInformation`,
         `Write-Output '===DISK==='; $disk | ConvertTo-Csv -NoTypeInformation`,
-        `Write-Output '===OS==='; $os | ConvertTo-Csv -NoTypeInformation`,
-        `Write-Output '===HOSTNAME==='; hostname`,
-        `Write-Output '===UPTIME==='; $uptime | ConvertTo-Csv -NoTypeInformation`,
+        `Write-Output '===OS==='; $osObj | Select-Object Caption,Version | ConvertTo-Csv -NoTypeInformation`,
+        `Write-Output '===HOSTNAME==='; Write-Output $osObj.CSName`,
+        `Write-Output '===UPTIME==='; Write-Output $upSec`,
       ].join('\n');
 
       const ps = spawn('powershell', [
@@ -383,12 +395,14 @@ function collectViaWMI(host, username, password) {
       ], {
         stdio: ['pipe', 'pipe', 'pipe'],
         timeout: 45000,
+        windowsHide: true,
       });
 
       let stdout = '';
       let stderr = '';
       let done = false;
 
+      ps.stdin.on('error', () => {});
       ps.stdout.setEncoding('utf8');
       ps.stdout.on('data', (chunk) => { stdout += chunk; });
 
@@ -435,8 +449,10 @@ function collectViaWMI(host, username, password) {
         }
       });
 
-      ps.stdin.write((username || '') + '\n');
-      ps.stdin.write((password || '') + '\n');
+      const cleanLine = (v) => String(v || '').replace(/[\r\n]/g, '');
+      ps.stdin.write(cleanLine(host) + '\n');
+      ps.stdin.write(cleanLine(username) + '\n');
+      ps.stdin.write(cleanLine(password) + '\n');
       ps.stdin.end();
     } catch (e) {
       reject(new Error(`WMI: ${e.message}`));
@@ -511,31 +527,16 @@ function parseWMICollect(output, host) {
     else if (section === 'hostname' && t) {
       result.hostname = t;
     }
-    else if (section === 'uptime' && vals.length >= 1) {
-      // Parse WMI LastBootUpTime format: "20260627123045.123456+480"
-      const bootTime = vals[0]?.replace(/^"|"$/g, '') || '';
-      if (bootTime && bootTime.length >= 14) {
-        try {
-          const year = bootTime.substring(0, 4);
-          const month = bootTime.substring(4, 6);
-          const day = bootTime.substring(6, 8);
-          const hour = bootTime.substring(8, 10);
-          const min = bootTime.substring(10, 12);
-          const sec = bootTime.substring(12, 14);
-          const bootDate = new Date(`${year}-${month}-${day}T${hour}:${min}:${sec}`);
-          const now = new Date();
-          const diffMs = now.getTime() - bootDate.getTime();
-          if (diffMs > 0) {
-            const seconds = Math.floor(diffMs / 1000);
-            result.uptime = {
-              seconds,
-              days: Math.floor(seconds / 86400),
-              hours: Math.floor((seconds % 86400) / 3600),
-              minutes: Math.floor((seconds % 3600) / 60),
-              label: `${Math.floor(seconds / 86400)}天 ${Math.floor((seconds % 86400) / 3600)}小时 ${Math.floor((seconds % 3600) / 60)}分钟`,
-            };
-          }
-        } catch {}
+    else if (section === 'uptime' && t) {
+      const seconds = parseInt(t.replace(/^"|"$/g, ''), 10);
+      if (!isNaN(seconds) && seconds > 0) {
+        result.uptime = {
+          seconds,
+          days: Math.floor(seconds / 86400),
+          hours: Math.floor((seconds % 86400) / 3600),
+          minutes: Math.floor((seconds % 3600) / 60),
+          label: `${Math.floor(seconds / 86400)}天 ${Math.floor((seconds % 86400) / 3600)}小时 ${Math.floor((seconds % 3600) / 60)}分钟`,
+        };
       }
     }
   }
@@ -629,111 +630,124 @@ function collectViaSNMP(host, community) {
       }
 
       // === Phase 2: Get CPU load via hrProcessorLoad ===
-      // hrProcessorLoad is a table (HOST-RESOURCES-MIB). Walk all entries and average them.
-      session.walk('1.3.6.1.2.1.25.3.3.1.2', 8, (walkErr, walkVarbinds) => {
-        if (!walkErr && walkVarbinds && walkVarbinds.length > 0) {
-          let totalLoad = 0;
-          let cpuCount = 0;
-          for (const wv of walkVarbinds) {
-            const load = parseInt(wv.value?.toString() || '0', 10);
-            if (!isNaN(load) && load >= 0) {
-              totalLoad += load;
-              cpuCount++;
+      // net-snmp subtree(oid, maxRepetitions, feedCb, doneCb) takes 4 args
+      const cpuVarbinds = [];
+      session.subtree('1.3.6.1.2.1.25.3.3.1.2', 8, (vbs) => {
+        if (Array.isArray(vbs)) cpuVarbinds.push(...vbs);
+      }, (walkErr) => {
+        try {
+          if (!walkErr && cpuVarbinds.length > 0) {
+            let totalLoad = 0;
+            let cpuCount = 0;
+            for (const wv of cpuVarbinds) {
+              const load = parseInt(wv.value?.toString() || '0', 10);
+              if (!isNaN(load) && load >= 0) {
+                totalLoad += load;
+                cpuCount++;
+              }
+            }
+            if (cpuCount > 0) {
+              result.cpu.cores = cpuCount;
+              result.cpu.usagePercent = Math.round(totalLoad / cpuCount);
             }
           }
-          if (cpuCount > 0) {
-            result.cpu.cores = cpuCount;
-            result.cpu.usagePercent = Math.round(totalLoad / cpuCount);
-          }
+
+          // === Phase 3: Get memory/storage via hrStorage ===
+          const storageEntries = [];
+          session.subtree('1.3.6.1.2.1.25.2.3.1', 8, (vbs) => {
+            if (Array.isArray(vbs)) storageEntries.push(...vbs);
+          }, (walkErr2) => {
+            try {
+              safeClose();
+
+              // hrStorageEntry fields:
+              // .1 = hrStorageIndex, .2 = hrStorageType, .3 = hrStorageDescr
+              // .4 = hrStorageAllocationUnits, .5 = hrStorageSize, .6 = hrStorageUsed
+              const storageMap = new Map();
+
+              if (!walkErr2 && storageEntries.length > 0) {
+                for (const entry of storageEntries) {
+                  const parts = entry.oid.split('.');
+                  if (parts.length < 2) continue;
+                  const fieldNum = parseInt(parts[parts.length - 2], 10);
+                  const idx = parseInt(parts[parts.length - 1], 10);
+                  if (isNaN(fieldNum) || isNaN(idx)) continue;
+
+                  if (!storageMap.has(idx)) {
+                    storageMap.set(idx, {});
+                  }
+                  const storage = storageMap.get(idx);
+                  const val = entry.value?.toString() || '';
+
+                  if (fieldNum === 2) {
+                    // hrStorageType OID: 1.3.6.1.2.1.25.2.1.x
+                    const typeParts = val.split('.');
+                    storage.type = parseInt(typeParts[typeParts.length - 1], 10) || 0;
+                  } else if (fieldNum === 3) {
+                    storage.descr = val;
+                  } else if (fieldNum === 4) {
+                    storage.allocationUnits = parseInt(val, 10) || 0;
+                  } else if (fieldNum === 5) {
+                    storage.size = parseInt(val, 10) || 0;
+                  } else if (fieldNum === 6) {
+                    storage.used = parseInt(val, 10) || 0;
+                  }
+                }
+              }
+
+              // RFC 2790 hrStorageType values:
+              // 1 = Other, 2 = RAM (hrStorageRam), 3 = VirtualMemory, 4 = FixedDisk, 5 = RemovableDisk, 10 = NetworkDisk
+              const diskTypes = new Set([4, 5, 10]);
+
+              for (const [idx, storage] of storageMap) {
+                if (!storage.size || !storage.allocationUnits) continue;
+
+                const totalBytes = storage.size * storage.allocationUnits;
+                const usedBytes = (storage.used || 0) * storage.allocationUnits;
+                const freeBytes = Math.max(totalBytes - usedBytes, 0);
+
+                const type = storage.type || 0;
+                const descr = (storage.descr || '').toLowerCase();
+
+                if (descr.includes('virtual') || descr.includes('swap') || descr.includes('cache')) continue;
+
+                if (type === 2) {
+                  // Physical RAM (hrStorageRam = .2)
+                  result.memory = {
+                    total: totalBytes,
+                    used: usedBytes,
+                    free: freeBytes,
+                    percent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0,
+                    totalFormatted: fmtBytes(totalBytes),
+                    usedFormatted: fmtBytes(usedBytes),
+                    freeFormatted: fmtBytes(freeBytes),
+                  };
+                } else if (diskTypes.has(type) && totalBytes > 0) {
+                  result.disks.push({
+                    drive: storage.descr || `Storage ${idx}`,
+                    label: storage.descr || '',
+                    total: totalBytes,
+                    used: usedBytes,
+                    free: freeBytes,
+                    percent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0,
+                    totalFormatted: fmtBytes(totalBytes),
+                    usedFormatted: fmtBytes(usedBytes),
+                    freeFormatted: fmtBytes(freeBytes),
+                  });
+                }
+              }
+
+              safeClose();
+              done(null, result);
+            } catch (e) {
+              safeClose();
+              done(e);
+            }
+          });
+        } catch (e) {
+          safeClose();
+          done(e);
         }
-
-        // === Phase 3: Get memory/storage via hrStorage ===
-        // hrStorageTable (1.3.6.1.2.1.25.2.3.1) - walk to find RAM and disk storage
-        session.walk('1.3.6.1.2.1.25.2.3.1', 8, (walkErr2, storageEntries) => {
-          safeClose();
-
-          // hrStorageEntry fields:
-          // .1 = hrStorageIndex, .2 = hrStorageType, .3 = hrStorageDescr
-          // .4 = hrStorageAllocationUnits, .5 = hrStorageSize, .6 = hrStorageUsed
-          const storageMap = new Map();
-
-          if (!walkErr2 && storageEntries) {
-            for (const entry of storageEntries) {
-              const parts = entry.oid.split('.');
-              if (parts.length < 2) continue;
-              const fieldNum = parseInt(parts[parts.length - 2], 10);
-              const idx = parseInt(parts[parts.length - 1], 10);
-              if (isNaN(fieldNum) || isNaN(idx)) continue;
-
-              if (!storageMap.has(idx)) {
-                storageMap.set(idx, {});
-              }
-              const storage = storageMap.get(idx);
-              const val = entry.value?.toString() || '';
-
-              if (fieldNum === 2) {
-                // hrStorageType OID: 1.3.6.1.2.1.25.2.1.x
-                const typeParts = val.split('.');
-                storage.type = parseInt(typeParts[typeParts.length - 1], 10) || 0;
-              } else if (fieldNum === 3) {
-                storage.descr = val;
-              } else if (fieldNum === 4) {
-                storage.allocationUnits = parseInt(val, 10) || 0;
-              } else if (fieldNum === 5) {
-                storage.size = parseInt(val, 10) || 0;
-              } else if (fieldNum === 6) {
-                storage.used = parseInt(val, 10) || 0;
-              }
-            }
-          }
-
-          // hrStorageType values:
-          // 1 = RAM, 3 = virtual memory, 4 = fixed disk, 5 = removable disk, 10 = network disk
-          const memoryTypes = new Set([1]);
-          const diskTypes = new Set([4, 5, 10]);
-
-          for (const [, storage] of storageMap) {
-            if (!storage.size || !storage.allocationUnits) continue;
-
-            const totalBytes = storage.size * storage.allocationUnits;
-            const usedBytes = storage.used * storage.allocationUnits;
-            const freeBytes = totalBytes - usedBytes;
-
-            const type = storage.type || 0;
-            const descr = (storage.descr || '').toLowerCase();
-
-            // Skip virtual memory and swap-like entries
-            if (descr.includes('virtual') || descr.includes('swap') || descr.includes('cache')) continue;
-
-            if (type === 1) {
-              // Physical RAM
-              result.memory = {
-                total: totalBytes,
-                used: usedBytes,
-                free: freeBytes,
-                percent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0,
-                totalFormatted: fmtBytes(totalBytes),
-                usedFormatted: fmtBytes(usedBytes),
-                freeFormatted: fmtBytes(freeBytes),
-              };
-            } else if (diskTypes.has(type) && totalBytes > 0) {
-              result.disks.push({
-                drive: storage.descr || `Storage ${idx}`,
-                label: storage.descr || '',
-                total: totalBytes,
-                used: usedBytes,
-                free: freeBytes,
-                percent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0,
-                totalFormatted: fmtBytes(totalBytes),
-                usedFormatted: fmtBytes(usedBytes),
-                freeFormatted: fmtBytes(freeBytes),
-              });
-            }
-          }
-
-          safeClose();
-          done(null, result);
-        });
       });
     });
   });

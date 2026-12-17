@@ -76,8 +76,8 @@ async function getCPUInfo() {
   if (process.platform === 'win32') {
     try {
       const output = execSync(
-        'powershell -Command "(Get-CimInstance Win32_Processor).NumberOfCores"',
-        { encoding: 'utf8', timeout: 5000 }
+        'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum"',
+        { encoding: 'utf8', timeout: 5000, windowsHide: true }
       );
       const pc = parseInt(output.trim(), 10);
       if (!isNaN(pc) && pc > 0) physicalCores = pc;
@@ -366,35 +366,56 @@ const fsAuth = storageAuthMiddleware;
 const ROOT = process.env.WINNAS_ROOT || os.homedir();
 
 function resolveSafe(subPath) {
-  // Empty / root: resolve against configured ROOT
   if (!subPath || subPath === '' || subPath === '.') {
     return path.resolve(ROOT);
   }
 
-  let normalized = subPath.replace(/\//g, '\\');
+  const isWin = process.platform === 'win32';
+  let normalized = isWin ? String(subPath).replace(/\//g, '\\') : String(subPath);
 
-  // Pure drive letter: "D:" or "d:" -> "D:\"
-  const driveOnly = normalized.match(/^([a-zA-Z]):\\?$/);
-  if (driveOnly) {
-    return driveOnly[1].toUpperCase() + ':\\';
+  if (isWin) {
+    const driveOnly = normalized.match(/^([a-zA-Z]):\\?$/);
+    if (driveOnly) {
+      return driveOnly[1].toUpperCase() + ':\\';
+    }
   }
 
-  // Absolute path (D:\folder, C:\path, \\server\share) — 全盘访问设计，显式放行
   if (path.isAbsolute(normalized)) {
     const resolved = path.resolve(normalized);
     const parsed = path.parse(resolved);
     if (!parsed || !parsed.root) return null;
-    // Prevent traversal above drive root
     if (resolved.length < parsed.root.length) return null;
     return resolved;
   }
 
-  // Relative path: resolve against ROOT（默认解析根，非安全沙箱）
+  // Relative path: resolve against ROOT with strict directory boundary check
   const resolved = path.resolve(ROOT, normalized);
-  const rootNorm = ROOT.replace(/\\/g, '/').toLowerCase();
-  const resolvedNorm = resolved.replace(/\\/g, '/').toLowerCase();
-  if (!resolvedNorm.startsWith(rootNorm)) return null;
+  const rootNorm = path.resolve(ROOT).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const resolvedNorm = resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (resolvedNorm !== rootNorm && !resolvedNorm.startsWith(rootNorm + '/')) return null;
   return resolved;
+}
+
+function isProtectedPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const parsed = path.parse(resolved);
+  // Block any drive root (C:\, D:\, /)
+  if (resolved === parsed.root) return true;
+  const isWin = process.platform === 'win32';
+  const normTarget = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normRoot = path.resolve(ROOT).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (isWin ? normTarget.toLowerCase() === normRoot.toLowerCase() : normTarget === normRoot) return true;
+  if (isWin) {
+    const low = normTarget.toLowerCase();
+    if (/^[a-z]:\/(windows|program files|program files \(x86\)|users|programdata)$/i.test(low)) return true;
+  } else {
+    if (['/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib64', '/proc', '/root', '/sbin', '/sys', '/usr', '/var'].includes(normTarget)) return true;
+  }
+  return false;
+}
+
+function isValidEntryName(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 255 && name !== '.' && name !== '..' && !/[\\/\r\n\0]/.test(name);
 }
 
 function statSafe(filePath) {
@@ -492,12 +513,12 @@ router.get('/fs/list', fsAuth, (req, res) => {
 // ── Create directory ───────────────────────────────────────
 router.post('/fs/mkdir', fsAuth, (req, res) => {
   try {
-    const { parentPath, name } = req.body;
-    if (!name) return res.status(400).json({ error: '缺少目录名' });
+    const { parentPath, name } = req.body || {};
+    if (!isValidEntryName(name)) return res.status(400).json({ error: '无效的目录名' });
     const parent = resolveSafe(parentPath || '');
     if (!parent) return res.status(403).json({ error: '路径访问被拒绝' });
     const newPath = path.join(parent, name);
-    if (!resolveSafe(path.relative(ROOT, newPath))) {
+    if (!resolveSafe(newPath)) {
       return res.status(403).json({ error: '路径访问被拒绝' });
     }
     if (fs.existsSync(newPath)) return res.status(409).json({ error: '目录已存在' });
@@ -567,8 +588,8 @@ router.delete('/fs/delete', fsAuth, (req, res) => {
     const subPath = req.query.path || '';
     const targetPath = resolveSafe(subPath);
     if (!targetPath) return res.status(403).json({ error: '路径访问被拒绝' });
-    if (path.normalize(targetPath) === path.normalize(ROOT)) {
-      return res.status(403).json({ error: '不能删除根目录' });
+    if (isProtectedPath(targetPath)) {
+      return res.status(403).json({ error: '不能删除根目录或系统受保护目录' });
     }
     const stat = statSafe(targetPath);
     if (!stat) return res.status(404).json({ error: '路径不存在' });
@@ -584,18 +605,19 @@ router.delete('/fs/delete', fsAuth, (req, res) => {
 // ── Rename ─────────────────────────────────────────────────
 router.post('/fs/rename', fsAuth, (req, res) => {
   try {
-    const { subPath, newName } = req.body;
-    if (!newName) return res.status(400).json({ error: '缺少新名称' });
+    const { subPath, newName } = req.body || {};
+    if (!isValidEntryName(newName)) return res.status(400).json({ error: '无效的新名称' });
     const oldPath = resolveSafe(subPath || '');
     if (!oldPath) return res.status(403).json({ error: '路径访问被拒绝' });
+    if (isProtectedPath(oldPath)) return res.status(403).json({ error: '不能重命名根目录或系统目录' });
     if (!fs.existsSync(oldPath)) return res.status(404).json({ error: '路径不存在' });
     const newPath = path.join(path.dirname(oldPath), newName);
-    if (!resolveSafe(path.relative(ROOT, newPath))) {
+    if (!resolveSafe(newPath)) {
       return res.status(403).json({ error: '路径访问被拒绝' });
     }
     if (fs.existsSync(newPath)) return res.status(409).json({ error: '目标名称已存在' });
     fs.renameSync(oldPath, newPath);
-    res.json({ success: true, newPath: path.relative(ROOT, newPath) });
+    res.json({ success: true, newPath });
   } catch (e) {
     console.error('[local-device] error:', e.message);
     res.status(500).json({ error: '操作失败，请查看服务端日志' });
@@ -635,15 +657,13 @@ router.get('/fs/download', fsAuth, (req, res) => {
 
     const range = req.headers.range;
     if (range) {
-      if (range.includes(',')) {
-        // 多段 Range 不支持
+      if (fileSize === 0 || range.includes(',')) {
         res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
         return;
       }
       const parts = range.replace(/bytes=/i, '').split('-');
       let start, end;
       if (parts[0] === '' && parts[1] !== undefined) {
-        // suffix range: bytes=-N
         const n = parseInt(parts[1], 10);
         if (isNaN(n) || n <= 0) {
           res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
@@ -653,8 +673,10 @@ router.get('/fs/download', fsAuth, (req, res) => {
         end = fileSize - 1;
       } else {
         start = parseInt(parts[0], 10);
-        end = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
-        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= fileSize || end >= fileSize) {
+        const parsedEnd = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
+        // Per RFC 9110 §14.1.2, clamp end >= fileSize to fileSize - 1
+        end = Math.min(parsedEnd, fileSize - 1);
+        if (isNaN(start) || isNaN(end) || start < 0 || start >= fileSize || end < start) {
           res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
           return;
         }
@@ -670,8 +692,9 @@ router.get('/fs/download', fsAuth, (req, res) => {
         'X-Content-Type-Options': 'nosniff',
       });
       const stream = fs.createReadStream(filePath, { start, end });
-      stream.pipe(res);
+      res.on('close', () => stream.destroy());
       stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy(); });
+      stream.pipe(res);
       return;
     }
 
@@ -683,8 +706,9 @@ router.get('/fs/download', fsAuth, (req, res) => {
       'X-Content-Type-Options': 'nosniff',
     });
     const stream = fs.createReadStream(filePath);
-    stream.pipe(res);
+    res.on('close', () => stream.destroy());
     stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy(); });
+    stream.pipe(res);
   } catch (e) {
     console.error('[local-device] download error:', e.message);
     if (!res.headersSent) res.status(500).json({ error: '读取文件失败，请查看服务端日志' });

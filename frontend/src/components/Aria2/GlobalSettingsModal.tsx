@@ -58,9 +58,9 @@ export default function GlobalSettingsModal({ isOpen, connId, onClose }: Props) 
   const handleSave = async () => {
     setSaving(true);
     try {
-      const changes: Record<string, any> = {};
+      const changes: Record<string, string> = {};
       for (const [k, v] of Object.entries(edits)) {
-        changes[k] = v === 'true' ? true : v === 'false' ? false : isNaN(Number(v)) ? v : Number(v);
+        changes[k] = String(v);
       }
       if (Object.keys(changes).length === 0) { onClose(); return; }
       await changeGlobalOption(connId, changes);

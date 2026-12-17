@@ -125,7 +125,8 @@ func main() {
 			ICMPTimeout: *icmpTimeout,
 		}
 
-		devs, n := runScan(config, subnet, enrich, localIP, localMAC, localHostname, len(allDevices) == 0)
+		includeLocal := localIP != "" && subnet.Contains(net.ParseIP(localIP))
+		devs, n := runScan(config, subnet, enrich, localIP, localMAC, localHostname, includeLocal)
 		allDevices = append(allDevices, devs...)
 		totalDevices += n
 	}
@@ -141,6 +142,7 @@ func main() {
 			if seenV6[entry.IP] {
 				continue
 			}
+			seenV6[entry.IP] = true
 			vendor := oui.Lookup(entry.MAC)
 			if vendor == "" {
 				vendor = "Unknown"
@@ -234,32 +236,54 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 			for _, ip := range allIPStrs {
 				icmp, hasICMP := icmpMap[ip]
 				mac, hasARP := arpMap[ip]
-				if hasICMP && hasARP && icmp.Reachable {
+				if hasICMP && icmp.Reachable && hasARP {
 					vendor := oui.Lookup(mac)
 					if vendor == "" {
 						vendor = "Unknown"
 					}
-				d := model.Device{
-					IP:         ip,
-					MAC:        mac,
-					Vendor:     vendor,
-					DeviceType: "unknown",
-					Source:     "icmp+arp",
-					Confidence: 0.5,
-					IsOnline:   true,
-					IsLocal:    false,
-					HWInfo: &model.HardwareInfo{
-						TTL:    icmp.TTL,
-						Source: "icmp+arp",
-					},
-				}
-				devices = append(devices, d)
-				seenIPs[ip] = true
+					d := model.Device{
+						IP:         ip,
+						MAC:        mac,
+						Vendor:     vendor,
+						DeviceType: "unknown",
+						Source:     "icmp+arp",
+						Confidence: 0.5,
+						IsOnline:   true,
+						IsLocal:    false,
+						HWInfo: &model.HardwareInfo{
+							TTL:    icmp.TTL,
+							Source: "icmp+arp",
+						},
+					}
+					devices = append(devices, d)
+					seenIPs[ip] = true
+				} else if hasICMP && icmp.Reachable {
+					// Routed/VPN/L3 ICMP-reachable hosts not in local L2 ARP cache
+					d := model.Device{
+						IP:         ip,
+						MAC:        "",
+						Vendor:     "Unknown",
+						DeviceType: "unknown",
+						Source:     "icmp",
+						Confidence: 0.3,
+						IsOnline:   true,
+						IsLocal:    false,
+						HWInfo: &model.HardwareInfo{
+							TTL:    icmp.TTL,
+							Source: "icmp",
+						},
+					}
+					devices = append(devices, d)
+					seenIPs[ip] = true
 				}
 			}
 
 			for _, entry := range arpEntries {
 				if seenIPs[entry.IP] || entry.IP == localIP {
+					continue
+				}
+				parsed := net.ParseIP(entry.IP)
+				if parsed == nil || !subnet.Contains(parsed) {
 					continue
 				}
 				vendor := oui.Lookup(entry.MAC)
@@ -270,19 +294,19 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 				if icmp, ok := icmpMap[entry.IP]; ok {
 					online = icmp.Reachable
 				}
-			d := model.Device{
-				IP:         entry.IP,
-				MAC:        entry.MAC,
-				Vendor:     vendor,
-				DeviceType: "unknown",
-				Source:     "arp",
-				Confidence: 0.3,
-				IsOnline:   online,
-				IsLocal:    false,
+				d := model.Device{
+					IP:         entry.IP,
+					MAC:        entry.MAC,
+					Vendor:     vendor,
+					DeviceType: "unknown",
+					Source:     "arp",
+					Confidence: 0.3,
+					IsOnline:   online,
+					IsLocal:    false,
+				}
+				devices = append(devices, d)
+				seenIPs[entry.IP] = true
 			}
-			devices = append(devices, d)
-			seenIPs[entry.IP] = true
-		}
 	} else {
 			for _, r := range icmpResults {
 				if !r.Reachable || seenIPs[r.IP] {
@@ -311,6 +335,10 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 		// ICMP-probe ARP entries to verify online status (ARP cache can be stale)
 		arpIPs := make([]string, 0, len(arpEntries))
 		for _, entry := range arpEntries {
+			parsed := net.ParseIP(entry.IP)
+			if parsed == nil || !subnet.Contains(parsed) {
+				continue
+			}
 			if !seenIPs[entry.IP] && entry.IP != localIP {
 				arpIPs = append(arpIPs, entry.IP)
 			}
@@ -321,7 +349,11 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 			icmpMap[r.IP] = r.Reachable
 		}
 		for _, entry := range arpEntries {
-			if seenIPs[entry.IP] {
+			parsed := net.ParseIP(entry.IP)
+			if parsed == nil || !subnet.Contains(parsed) {
+				continue
+			}
+			if seenIPs[entry.IP] || entry.IP == localIP {
 				continue
 			}
 			vendor := oui.Lookup(entry.MAC)
@@ -405,20 +437,13 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 						if info == nil {
 							return
 						}
-						var hostname, osDescr string
-						if info.SysName != "" && (d.Hostname == "" || d.Hostname == d.IP) {
-							hostname = info.SysName
-						}
-						if info.SysDescr != "" {
-							osDescr = info.SysDescr
-						}
 						mu.Lock()
 						d.HWInfo.Source = "snmp"
-						if osDescr != "" {
-							d.HWInfo.OS = osDescr
+						if info.SysDescr != "" {
+							d.HWInfo.OS = info.SysDescr
 						}
-						if hostname != "" {
-							d.Hostname = hostname
+						if info.SysName != "" && (d.Hostname == "" || d.Hostname == d.IP) {
+							d.Hostname = info.SysName
 						}
 						mu.Unlock()
 					}()
@@ -448,43 +473,24 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 						if fp == nil {
 							return
 						}
-						// Compute desired fields locally first
-						var hostname, model, firmware, osType string
-						var setHostname, setOS bool
-						if fp.Server != "" {
-							firmware = fp.Server
-						}
-						if fp.Model != "" {
-							model = fp.Model
-						}
-						if fp.Title != "" && (d.Hostname == "" || d.Hostname == d.IP) {
-							hostname = fp.Title
-							setHostname = true
-						}
-						if fp.TLS_CN != "" {
-							hostname = fp.TLS_CN
-							setHostname = true
-						}
-						if fp.Type != "" {
-							osType = fp.Type
-							setOS = true
-							// Only set firmware from type if no server header was captured
-							if firmware == "" {
-								firmware = fp.Type
-							}
+						firmware := fp.Server
+						if firmware == "" && fp.Type != "" {
+							firmware = fp.Type
 						}
 						mu.Lock()
 						if firmware != "" {
 							d.HWInfo.Firmware = firmware
 						}
-						if model != "" {
-							d.HWInfo.Model = model
+						if fp.Model != "" {
+							d.HWInfo.Model = fp.Model
 						}
-						if setHostname {
-							d.Hostname = hostname
+						if fp.Type != "" {
+							d.HWInfo.HTTPType = fp.Type
 						}
-						if setOS && d.OS == "" {
-							d.OS = osType
+						if fp.TLS_CN != "" && (d.Hostname == "" || d.Hostname == d.IP) {
+							d.Hostname = fp.TLS_CN
+						} else if fp.Title != "" && (d.Hostname == "" || d.Hostname == d.IP) {
+							d.Hostname = fp.Title
 						}
 						d.HWInfo.Source = "http"
 						mu.Unlock()
@@ -509,9 +515,15 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 
 		if enrich.MDNS {
 			for _, mr := range mdnsResults {
+				mrHostClean := strings.TrimSuffix(mr.Hostname, ".local")
 				for i := range devices {
 					d := &devices[i]
-					if d.IP == mr.IP || d.Hostname == mr.Hostname {
+					ipMatch := mr.IP != "" && d.IP == mr.IP
+					hostMatch := mrHostClean != "" && d.Hostname != "" && strings.EqualFold(strings.TrimSuffix(d.Hostname, ".local"), mrHostClean)
+					if ipMatch || hostMatch {
+						if mrHostClean != "" && (d.Hostname == "" || d.Hostname == d.IP) {
+							d.Hostname = mrHostClean
+						}
 						for _, svc := range mr.Services {
 							if modelName, ok := svc.TXT["model"]; ok && modelName != "" {
 								if d.HWInfo == nil {
@@ -575,7 +587,7 @@ func runScan(config model.ScanConfig, subnet *net.IPNet, enrich model.EnrichConf
 			}
 			if d.HWInfo != nil {
 				sig.TTL = d.HWInfo.TTL
-				sig.HTTPType = d.OS
+				sig.HTTPType = d.HWInfo.HTTPType
 				sig.HTTPServer = d.HWInfo.Firmware
 				sig.SNMPDescr = d.HWInfo.OS
 				if d.HWInfo.Source == "ssdp" {
@@ -640,16 +652,23 @@ func discoverLocalSubnet() string {
 		return ""
 	}
 	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
 		for _, addr := range addrs {
 			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() {
+			if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
 				continue
 			}
-			return ipNet.String()
+			ones, _ := ipNet.Mask.Size()
+			if ones < 20 {
+				continue
+			}
+			return (&net.IPNet{IP: ipNet.IP.Mask(ipNet.Mask), Mask: ipNet.Mask}).String()
 		}
 	}
 	return ""
@@ -660,13 +679,16 @@ func getLocalDevice() model.Device {
 	interfaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range interfaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
 			addrs, err := iface.Addrs()
 			if err != nil {
 				continue
 			}
 			for _, addr := range addrs {
 				ipNet, ok := addr.(*net.IPNet)
-				if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() {
+				if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
 					continue
 				}
 				ip = ipNet.IP.String()

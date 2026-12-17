@@ -46,7 +46,7 @@ function formatEta(eta: number): string {
 function mapQbStatus(state: string): TorrentItem['status'] {
   switch (state) {
     case 'pausedDL': case 'pausedUP': return 'paused';
-    case 'stalledDL': case 'stalledUP': case 'downloading': case 'forcedDL': case 'metaDL': case 'forcedMetaDL': return 'downloading';
+    case 'stalledDL': case 'downloading': case 'forcedDL': case 'metaDL': case 'forcedMetaDL': return 'downloading';
     case 'uploading': case 'forcedUP': case 'stalledUP': return 'seeding';
     case 'queuedDL': case 'queuedUP': case 'checkingDL': case 'checkingUP': case 'checkingResumeData': return 'queued';
     default: return 'paused';
@@ -309,12 +309,16 @@ export default function QBitTorrentPanel({ isOpen, service, onClose }: Props) {
     const torrent = torrents.find(x => x.id === id);
     if (!torrent?.hash) return;
     setActingHashes(prev => new Set(prev).add(id));
-    const result = await qbProxy('/api/v2/torrents/pause', 'POST', { hashes: torrent.hash }, 'form');
-    if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
-    await new Promise(r => setTimeout(r, 300));
-    setTorrents(prev => prev.map(x => x.id === id ? { ...x, status: 'paused' as const, speed: '0 B/s' } : x));
-    setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
-    toast.success(t('services.taskPaused'));
+    try {
+      const result = await qbProxy('/api/v2/torrents/pause', 'POST', { hashes: torrent.hash }, 'form');
+      if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
+      if (result?.statusCode !== 200) { toast.error('暂停失败'); return; }
+      await new Promise(r => setTimeout(r, 300));
+      setTorrents(prev => prev.map(x => x.id === id ? { ...x, status: 'paused' as const, speed: '0 B/s' } : x));
+      toast.success(t('services.taskPaused'));
+    } finally {
+      setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
+    }
   };
 
   // ── Resume torrent ──
@@ -322,12 +326,16 @@ export default function QBitTorrentPanel({ isOpen, service, onClose }: Props) {
     const torrent = torrents.find(x => x.id === id);
     if (!torrent?.hash) return;
     setActingHashes(prev => new Set(prev).add(id));
-    const result = await qbProxy('/api/v2/torrents/resume', 'POST', { hashes: torrent.hash }, 'form');
-    if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
-    await new Promise(r => setTimeout(r, 300));
-    setTorrents(prev => prev.map(x => x.id === id ? { ...x, status: 'downloading' as const } : x));
-    setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
-    toast.success(t('services.taskResumed'));
+    try {
+      const result = await qbProxy('/api/v2/torrents/resume', 'POST', { hashes: torrent.hash }, 'form');
+      if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
+      if (result?.statusCode !== 200) { toast.error('恢复失败'); return; }
+      await new Promise(r => setTimeout(r, 300));
+      setTorrents(prev => prev.map(x => x.id === id ? { ...x, status: 'downloading' as const } : x));
+      toast.success(t('services.taskResumed'));
+    } finally {
+      setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
+    }
   };
 
   // ── Delete torrent ──
@@ -336,12 +344,16 @@ export default function QBitTorrentPanel({ isOpen, service, onClose }: Props) {
     if (!torrent?.hash) return;
     if (!confirm(t('confirmDelete', { ip: torrent.name }))) return;
     setActingHashes(prev => new Set(prev).add(id));
-    const result = await qbProxy('/api/v2/torrents/delete', 'POST', { hashes: torrent.hash, deleteFiles: 'false' }, 'form');
-    if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
-    await new Promise(r => setTimeout(r, 300));
-    setTorrents(prev => prev.filter(x => x.id !== id));
-    setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
-    toast.success(t('services.taskDeleted'));
+    try {
+      const result = await qbProxy('/api/v2/torrents/delete', 'POST', { hashes: torrent.hash, deleteFiles: 'false' }, 'form');
+      if (result?.needsAuth) { setAuthed(false); setShowLogin(true); return; }
+      if (result?.statusCode !== 200) { toast.error('删除失败'); return; }
+      await new Promise(r => setTimeout(r, 300));
+      setTorrents(prev => prev.filter(x => x.id !== id));
+      toast.success(t('services.taskDeleted'));
+    } finally {
+      setActingHashes(prev => { const n = new Set(prev); n.delete(id); return n; });
+    }
   };
 
   // ── Apply speed limits (correct API: /api/v2/app/setPreferences) ──

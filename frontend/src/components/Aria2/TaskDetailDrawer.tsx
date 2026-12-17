@@ -88,7 +88,7 @@ export default function TaskDetailDrawer({ visible, connId, gid, onClose, onRemo
     if (!status?.gid) return;
     setSavingOpts(true);
     try {
-      const val = value === 'true' ? true : value === 'false' ? false : isNaN(Number(value)) ? value : Number(value);
+      const val = String(value);
       await changeOption(connId, status.gid, { [key]: val });
       toast.success(`${key} 已更新`);
       setOptions(prev => ({ ...prev, [key]: val }));

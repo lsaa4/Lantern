@@ -68,9 +68,10 @@ export default function AListPanel({ isOpen, service, onClose, onOpenWeb }: Prop
   const [password, setPassword] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
-  const callAlistApi = useCallback(async (apiPath: string, body: any = {}) => {
+  const callAlistApi = useCallback(async (apiPath: string, body: any = {}, tokenOverride?: string) => {
     const hdrs: Record<string, string> = {};
-    if (token) hdrs['Authorization'] = token;
+    const activeToken = tokenOverride !== undefined ? tokenOverride : token;
+    if (activeToken) hdrs['Authorization'] = activeToken;
 
     const { data } = await api.post(`/services/${service.id}/proxy`, {
       path: apiPath,
@@ -86,10 +87,10 @@ export default function AListPanel({ isOpen, service, onClose, onOpenWeb }: Prop
     return { statusCode: data?.statusCode, data: result };
   }, [service.id, token]);
 
-  const loadFiles = useCallback(async (dirPath: string) => {
+  const loadFiles = useCallback(async (dirPath: string, tokenOverride?: string) => {
     setLoading(true);
     try {
-      const resp = await callAlistApi('/api/fs/list', { path: dirPath, password: '', page: 1, per_page: 0, refresh: false });
+      const resp = await callAlistApi('/api/fs/list', { path: dirPath, password: '', page: 1, per_page: 0, refresh: false }, tokenOverride);
 
       if (resp.statusCode === 200 && resp.data?.code === 200) {
         const content = resp.data.data?.content || [];
@@ -124,7 +125,7 @@ export default function AListPanel({ isOpen, service, onClose, onOpenWeb }: Prop
         try { localStorage.setItem(getTokenKey(service.id), newToken); } catch {}
         setShowLogin(false);
         toast.success(t('alist.loginSuccess') || '登录成功');
-        loadFiles(path);
+        loadFiles(path, newToken);
       } else {
         toast.error(resp.data?.message || t('alist.loginFailed') || '登录失败');
       }
@@ -348,10 +349,13 @@ export default function AListPanel({ isOpen, service, onClose, onOpenWeb }: Prop
               const filePath = path === '/' ? `/${f.name}` : `${path}/${f.name}`;
               const isDeleting = deleting.has(filePath);
               return (
-                <button
+                <div
                   key={f.name}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => f.is_dir ? navigateTo(filePath) : openDownload(filePath)}
-                  className="flex flex-col items-center gap-1.5 p-3 rounded-xl hover:bg-gray-50 dark:hover:bg-background transition-colors group relative"
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); f.is_dir ? navigateTo(filePath) : openDownload(filePath); } }}
+                  className="flex flex-col items-center gap-1.5 p-3 rounded-xl hover:bg-gray-50 dark:hover:bg-background transition-colors group relative cursor-pointer"
                 >
                   {f.is_dir ? <FolderOpen size={32} className="text-tertiary" /> : <File size={32} className="text-gray-400" />}
                   <span className="text-[10px] text-center leading-tight line-clamp-2 break-all w-full">{f.name}</span>
@@ -366,16 +370,16 @@ export default function AListPanel({ isOpen, service, onClose, onOpenWeb }: Prop
                       </button>
                     </Tooltip>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
         ) : (
           <Table aria-label="文件" removeWrapper className="text-xs">
             <TableHeader>
-              <TableColumn>{t('col.hostname')}</TableColumn>
-              <TableColumn>{t('services.add')}</TableColumn>
-              <TableColumn>Modified</TableColumn>
+              <TableColumn>{t('custom.name') || '名称'}</TableColumn>
+              <TableColumn>大小</TableColumn>
+              <TableColumn>修改时间</TableColumn>
               <TableColumn>{t('col.actions')}</TableColumn>
             </TableHeader>
             <TableBody emptyContent={t('alist.emptyDir')}>

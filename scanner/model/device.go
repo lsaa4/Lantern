@@ -26,8 +26,9 @@ type HardwareInfo struct {
 	TTL          int    `json:"ttl,omitempty"`
 	Source       string `json:"source,omitempty"`
 	DiscoveredAt string `json:"discovered_at,omitempty"`
-	SSDPType     string `json:"ssdp_type,omitempty"`
-	MacRandomized bool  `json:"mac_randomized,omitempty"`
+	SSDPType      string `json:"ssdp_type,omitempty"`
+	HTTPType      string `json:"http_type,omitempty"`
+	MacRandomized bool   `json:"mac_randomized,omitempty"`
 }
 
 type Device struct {

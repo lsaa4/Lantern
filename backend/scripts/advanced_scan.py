@@ -90,7 +90,7 @@ PORT_SERVICE_MAP = {
     3128: "squid", 3306: "mysql", 3389: "rdp", 3689: "daap",
     5000: "upnp", 5001: "synology", 5353: "mdns", 5357: "wsd",
     5432: "postgres", 5672: "amqp", 5900: "vnc", 6379: "redis",
-    6690: "synology-ds", 7000: "aria2", 8000: "http-alt",
+    6690: "synology-ds", 6800: "aria2", 7000: "aria2", 8000: "http-alt",
     8006: "proxmox", 8080: "http-proxy", 8089: "splunk",
     8096: "jellyfin", 8123: "homeassistant", 8200: "minidlna",
     8443: "https-alt", 8888: "http-alt", 8989: "sonarr",
@@ -128,32 +128,43 @@ def emit_summary(total, duration_ms):
     print(json.dumps(obj), flush=True)
 
 # ── Phase 1: ARP Discovery ────────────────────────────────────
-def arp_scan_system():
-    """Parse system ARP cache (Windows/Linux)."""
+def arp_scan_system(network=None):
+    """Parse system ARP cache (Windows/Linux/macOS), skipping broadcast/multicast/non-subnet entries."""
     results = {}
     try:
         import platform
         if platform.system().lower() == "windows":
-            out = subprocess.check_output(["arp", "-a"], text=True, timeout=8)
+            out = subprocess.check_output(["arp", "-a"], text=True, errors="replace", timeout=8)
         else:
-            out = subprocess.check_output(["arp", "-a", "-n"], text=True, timeout=8)
+            try:
+                out = subprocess.check_output(["arp", "-a", "-n"], text=True, errors="replace", timeout=8)
+            except Exception:
+                out = subprocess.check_output(["ip", "neigh", "show"], text=True, errors="replace", timeout=8)
         for line in out.split("\n"):
             line = line.strip()
-            if not line or "Interface" in line or "Internet" in line:
+            if not line or "Interface" in line or "Internet" in line or "FAILED" in line or "INCOMPLETE" in line:
                 continue
             parts = line.split()
             ip = None
             mac = None
             for part in parts:
+                token = part.strip("()")
                 try:
-                    ipaddress.ip_address(part)
-                    ip = part
+                    ip_obj = ipaddress.ip_address(token)
+                    if ip_obj.version == 4 and not ip_obj.is_multicast and not ip_obj.is_loopback and str(ip_obj) != "255.255.255.255":
+                        ip = str(ip_obj)
                 except Exception:
                     pass
-                clean = part.replace("-", ":").replace(".", ":")
-                if clean.count(":") == 5 and len(clean) == 17:
-                    mac = clean
-            if ip and mac:
+                clean = token.replace("-", ":").replace(".", ":")
+                if clean.count(":") == 5 and len(clean) == 17 and re.match(r"^[0-9a-fA-F:]+$", clean):
+                    mac = clean.upper()
+            if ip and mac and mac != "FF:FF:FF:FF:FF:FF" and mac != "00:00:00:00:00:00":
+                if network is not None:
+                    ip_obj = ipaddress.ip_address(ip)
+                    if ip_obj not in network:
+                        continue
+                    if network.prefixlen < 31 and (ip_obj == network.network_address or ip_obj == network.broadcast_address):
+                        continue
                 results[ip] = mac
     except Exception:
         pass
@@ -163,21 +174,21 @@ def ping_host(ip, timeout=2):
     """Ping a host, return (reachable, ttl)."""
     try:
         import platform
-        ms = int(timeout * 1000)
-        if platform.system().lower() == "windows":
+        is_win = platform.system().lower() == "windows"
+        ms = max(200, int(timeout * 1000))
+        if is_win:
             cmd = ["ping", "-n", "1", "-w", str(ms), str(ip)]
         else:
-            cmd = ["ping", "-c", "1", "-W", str(int(timeout)), str(ip)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 3)
+            cmd = ["ping", "-c", "1", "-W", str(max(1, int(timeout))), str(ip)]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout + 3)
         if r.returncode == 0:
             ttl = 0
-            for line in r.stdout.split("\n"):
-                if "ttl=" in line.lower():
-                    try:
-                        ttl = int(line.lower().split("ttl=")[1].split()[0])
-                    except Exception:
-                        pass
-                    break
+            m = re.search(r"ttl[=:]\s*(\d+)", r.stdout, re.IGNORECASE)
+            if m:
+                ttl = int(m.group(1))
+            # On Windows, 'Destination host unreachable' can still exit 0 without TTL=
+            if is_win and ttl <= 0:
+                return False, 0
             return True, ttl
         return False, 0
     except Exception:
@@ -187,19 +198,17 @@ def ping_host(ip, timeout=2):
 def tcp_connect(ip, port, timeout=1.5):
     """Try TCP connect, return (open, banner_bytes)."""
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        if sock.connect_ex((ip, port)) == 0:
-            banner = b""
-            try:
-                sock.settimeout(2)
-                banner = sock.recv(1024)
-            except Exception:
-                pass
-            sock.close()
-            return True, banner
-        sock.close()
-        return False, b""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            if sock.connect_ex((ip, port)) == 0:
+                banner = b""
+                try:
+                    sock.settimeout(2)
+                    banner = sock.recv(1024)
+                except Exception:
+                    pass
+                return True, banner
+            return False, b""
     except Exception:
         return False, b""
 
@@ -209,6 +218,7 @@ def http_probe(ip, port=80, timeout=3):
     import ssl as _ssl_module
     for scheme, use_ssl in [("http", False), ("https", True)]:
         p = 443 if use_ssl else (port or 80)
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(timeout)
@@ -218,7 +228,6 @@ def http_probe(ip, port=80, timeout=3):
                 ctx.verify_mode = _ssl_module.CERT_NONE
                 sock = ctx.wrap_socket(sock, server_hostname=ip)
             if sock.connect_ex((ip, p)) != 0:
-                sock.close()
                 continue
             req = f"GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: Lantern/2.0\r\n\r\n"
             sock.settimeout(timeout)
@@ -234,9 +243,8 @@ def http_probe(ip, port=80, timeout=3):
                         break
                 except Exception:
                     break
-            sock.close()
             if not data:
-                return None
+                continue
             text = data.decode("utf-8", errors="replace")
             lines = text.split("\r\n")
             status = 0
@@ -258,25 +266,38 @@ def http_probe(ip, port=80, timeout=3):
                 title = m_body.group(1).strip()
             ssl_subject = ""
             if use_ssl:
+                tf_name = None
                 try:
                     from ssl import get_server_certificate as _gsc
                     cert_pem = _gsc((ip, 443), timeout=3)
                     import tempfile, os as _os
                     tf = tempfile.NamedTemporaryFile(delete=False, suffix=".pem")
+                    tf_name = tf.name
                     tf.write(cert_pem.encode())
                     tf.close()
                     import subprocess as _sp
-                    r2 = _sp.run(["openssl", "x509", "-noout", "-subject", "-in", tf.name],
+                    r2 = _sp.run(["openssl", "x509", "-noout", "-subject", "-in", tf_name],
                                  capture_output=True, text=True, timeout=5)
                     if r2.returncode == 0:
                         ssl_subject = r2.stdout.strip()
-                    _os.unlink(tf.name)
                 except Exception:
                     pass
+                finally:
+                    if tf_name:
+                        try:
+                            os.unlink(tf_name)
+                        except Exception:
+                            pass
             return {"status": status, "server": server, "title": title,
                     "ssl_subject": ssl_subject, "scheme": scheme, "port": p}
         except Exception:
             pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
     return None
 
 def banner_interpret(b):
@@ -408,28 +429,29 @@ def classify_device(vendor, hostname, ttl, ports, http_info, ssdp_results):
         dt_votes["server"] = dt_votes.get("server", 0) + 0.25
         dt_votes["virtual"] = dt_votes.get("virtual", 0) + 0.15
 
-    # 5. HTTP server header → type + OS
-    if http_info and http_info.get("server"):
-        svr = http_info["server"].lower()
-        if any(w in svr for w in ["routeros", "mikrotik"]):
-            dt_votes["router"] = dt_votes.get("router", 0) + 0.4
-            os_votes["Embedded"] = os_votes.get("Embedded", 0) + 0.2
-        elif any(w in svr for w in ["openwrt", "luci"]):
-            dt_votes["router"] = dt_votes.get("router", 0) + 0.4
-            os_votes["Linux"] = os_votes.get("Linux", 0) + 0.2
-        elif "iis" in svr or "microsoft" in svr:
-            dt_votes["desktop"] = dt_votes.get("desktop", 0) + 0.15
-            os_votes["Windows"] = os_votes.get("Windows", 0) + 0.2
-        elif "apache" in svr:
-            dt_votes["server"] = dt_votes.get("server", 0) + 0.15
-            os_votes["Linux"] = os_votes.get("Linux", 0) + 0.1
-        elif "nginx" in svr:
-            dt_votes["server"] = dt_votes.get("server", 0) + 0.1
-            os_votes["Linux"] = os_votes.get("Linux", 0) + 0.1
-        elif "synology" in svr:
-            dt_votes["nas"] = dt_votes.get("nas", 0) + 0.5
-        elif "upnp" in svr:
-            dt_votes["router"] = dt_votes.get("router", 0) + 0.1
+    # 5. HTTP server header & title → type + OS
+    if http_info:
+        if http_info.get("server"):
+            svr = http_info["server"].lower()
+            if any(w in svr for w in ["routeros", "mikrotik"]):
+                dt_votes["router"] = dt_votes.get("router", 0) + 0.4
+                os_votes["Embedded"] = os_votes.get("Embedded", 0) + 0.2
+            elif any(w in svr for w in ["openwrt", "luci"]):
+                dt_votes["router"] = dt_votes.get("router", 0) + 0.4
+                os_votes["Linux"] = os_votes.get("Linux", 0) + 0.2
+            elif "iis" in svr or "microsoft" in svr:
+                dt_votes["desktop"] = dt_votes.get("desktop", 0) + 0.15
+                os_votes["Windows"] = os_votes.get("Windows", 0) + 0.2
+            elif "apache" in svr:
+                dt_votes["server"] = dt_votes.get("server", 0) + 0.15
+                os_votes["Linux"] = os_votes.get("Linux", 0) + 0.1
+            elif "nginx" in svr:
+                dt_votes["server"] = dt_votes.get("server", 0) + 0.1
+                os_votes["Linux"] = os_votes.get("Linux", 0) + 0.1
+            elif "synology" in svr:
+                dt_votes["nas"] = dt_votes.get("nas", 0) + 0.5
+            elif "upnp" in svr:
+                dt_votes["router"] = dt_votes.get("router", 0) + 0.1
 
         http_title = (http_info.get("title") or "").lower()
         if "router" in http_title or "login" in http_title:
@@ -515,17 +537,18 @@ def main():
     parser = argparse.ArgumentParser(description="Lantern Deep Scanner")
     parser.add_argument("--subnet", default="")
     parser.add_argument("--concurrency", type=int, default=200)
+    parser.add_argument("--enrich-concurrency", type=int, default=30)
     parser.add_argument("--icmp-timeout", type=int, default=2000)
-    parser.add_argument("--portscan", action="store_true", default=True)
+    parser.add_argument("--portscan", action="store_true", default=False)
     parser.add_argument("--port-concurrency", type=int, default=50)
     parser.add_argument("--port-timeout", type=int, default=1500)
-    parser.add_argument("--snmp", action="store_true")
-    parser.add_argument("--mdns", action="store_true")
-    parser.add_argument("--ssdp", action="store_true", default=True)
-    parser.add_argument("--netbios", action="store_true")
-    parser.add_argument("--http", action="store_true", default=True)
+    parser.add_argument("--snmp", action="store_true", default=False)
+    parser.add_argument("--mdns", action="store_true", default=False)
+    parser.add_argument("--ssdp", action="store_true", default=False)
+    parser.add_argument("--netbios", action="store_true", default=False)
+    parser.add_argument("--http", action="store_true", default=False)
     parser.add_argument("--extra-ports", default="")
-    parser.add_argument("--ipv6", action="store_true")
+    parser.add_argument("--ipv6", action="store_true", default=False)
 
     args = parser.parse_args()
     subnet_str = args.subnet or get_local_subnet()
@@ -546,13 +569,14 @@ def main():
 
     t0 = time.time()
     total_devices = 0
+    seen = set()
     icmp_timeout_s = args.icmp_timeout / 1000.0
     port_timeout_s = max(0.3, args.port_timeout / 1000.0)
 
     for sub_s in subnet_strs:
         try:
             network = ipaddress.ip_network(sub_s, strict=False)
-            all_ips = [str(ip) for ip in network.hosts()]
+            all_ips = [str(ip) for ip in (network.hosts() if network.prefixlen < 31 else network)]
         except Exception:
             sys.stderr.write(f"Invalid subnet: {sub_s}\n")
             sys.stderr.flush()
@@ -572,7 +596,7 @@ def main():
         # ── Phase 1: ARP Discovery ──────────────────────────
         sys.stderr.write("[1/5] ARP cache discovery...\n")
         sys.stderr.flush()
-        arp_macs = arp_scan_system()
+        arp_macs = arp_scan_system(network)
         sys.stderr.write(f"  ARP entries: {len(arp_macs)}\n")
         sys.stderr.flush()
 
@@ -608,7 +632,7 @@ def main():
                 warm_ips = list(set(all_ips[:500]) - set(ping_results.keys()))
                 for ip in warm_ips:
                     ex.submit(ping_host, ip, 0.3)
-            arp_macs = arp_scan_system()
+            arp_macs = arp_scan_system(network)
             sys.stderr.write(f"  ARP entries (post-warm): {len(arp_macs)}\n")
             sys.stderr.flush()
 
@@ -689,7 +713,6 @@ def main():
                     ssdp_by_ip[ip] = []
                 ssdp_by_ip[ip].append(entry)
 
-        seen = set()
         emit_count = 0
 
         # Emit devices from ARP table
@@ -713,10 +736,12 @@ def main():
                 hw["source"] = "python+tcp"
 
             http_info = http_info_map.get(ip)
+            resolved_host = resolve_hostname(ip) if online else ""
+            vendor_name = lookup_vendor(mac) or ""
 
             dt, os_name, conf = classify_device(
-                lookup_vendor(mac) or mac or "",
-                resolve_hostname(ip) if online else "",
+                vendor_name or mac or "",
+                resolved_host,
                 ttl_val, [p["port"] for p in ports_list],
                 http_info, ssdp_by_ip.get(ip, [])
             )
@@ -734,8 +759,8 @@ def main():
                 src = "python+http"
 
             emit_device(ip, mac=mac,
-                        hostname=resolve_hostname(ip) if online else "",
-                        vendor=lookup_vendor(mac) or "",
+                        hostname=resolved_host,
+                        vendor=vendor_name,
                         device_type=dt, os=os_name, source=src,
                         confidence=conf, is_online=online,
                         open_ports=ports_list if ports_list else None,
@@ -752,15 +777,16 @@ def main():
                     entry = {"port": p, "service": PORT_SERVICE_MAP.get(p, ""), "protocol": "tcp"}
                     ports_list.append(entry)
                 http_info = http_info_map.get(ip)
+                resolved_host = resolve_hostname(ip)
                 dt, os_name, conf = classify_device(
-                    "", resolve_hostname(ip),
+                    "", resolved_host,
                     ping_results[ip], [p["port"] for p in ports_list],
                     http_info, ssdp_by_ip.get(ip, [])
                 )
                 hw = {"ttl": ping_results[ip]}
                 if ports_list:
                     hw["source"] = "python+tcp"
-                emit_device(ip, hostname=resolve_hostname(ip),
+                emit_device(ip, hostname=resolved_host,
                             device_type=dt, os=os_name, source="python+icmp",
                             confidence=conf, is_online=True,
                             open_ports=ports_list if ports_list else None,

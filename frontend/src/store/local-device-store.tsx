@@ -156,8 +156,24 @@ export function LocalDeviceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (storageAuthed) loadFiles(fbPath);
-  }, [fbPath, storageAuthed, loadFiles]);
+    const onLogout = () => {
+      setStorageAuthed(false);
+      setShowStorage(false);
+    };
+    const onLogin = () => {
+      setStorageAuthed(true);
+    };
+    window.addEventListener('storage:logout', onLogout);
+    window.addEventListener('storage:login', onLogin);
+    return () => {
+      window.removeEventListener('storage:logout', onLogout);
+      window.removeEventListener('storage:login', onLogin);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (showStorage && storageAuthed) loadFiles(fbPath);
+  }, [fbPath, showStorage, storageAuthed, loadFiles]);
 
   const navigateTo = useCallback((fsPath: string) => {
     setFbPath(fsPath);

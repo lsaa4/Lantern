@@ -67,34 +67,37 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
   const [showAutoPanel, setShowAutoPanel] = useState(false);
   const [lastAutoError, setLastAutoError] = useState<string | null>(null);
   const collectingRef = useRef(false);
+  const configDirtyRef = useRef(false);
   const INTERVAL_PRESETS = [0.5, 1, 2, 5, 10, 30, 60];
 
-  // 配置变化自动保存（防抖 500ms）：即使不点"保存并采集"，
-  // 自动采集也会使用 UI 中的最新凭证
+  // 配置变化自动保存（仅在用户修改配置字段后防抖保存，避免查看页面就自动写入）
   useEffect(() => {
-    if (loading) return; // 初次加载不触发
+    if (loading || !configDirtyRef.current) return;
     const t = setTimeout(() => {
-      saveMonitoringConfig(deviceId, {
+      const payload: Partial<MonitoringConfig> = {
         method: method as any,
-        ssh_port: parseInt(sshPort) || 22,
+        ssh_port: parseInt(sshPort, 10) || 22,
         username,
-        password,
         snmp_community: snmpCommunity,
         enabled: 1,
-      }).catch(() => { /* 静默，采集时会再报错 */ });
+      };
+      if (password !== '••••••••') payload.password = password;
+      saveMonitoringConfig(deviceId, payload).catch(() => { /* 静默，采集时会再报错 */ });
     }, 500);
     return () => clearTimeout(t);
   }, [method, sshPort, username, password, snmpCommunity, deviceId, loading]);
 
-  // 自动采集定时器：动态跟随 autoCollect / intervalSec，防止上一次未完成时并发采集
+  // 自动采集定时器：动态跟随 autoCollect / intervalSec，页面隐藏或配置加载中暂停
   useEffect(() => {
-    if (!autoCollect || isPassiveDevice) return;
+    if (loading || !autoCollect || isPassiveDevice) return;
+    let cancelled = false;
     const ms = Math.max(500, Math.round(intervalSec * 1000));
     const timer = setInterval(async () => {
-      if (collectingRef.current) return;
+      if (cancelled || document.hidden || collectingRef.current) return;
       collectingRef.current = true;
       try {
         const result = await collectMonitoringData(deviceId);
+        if (cancelled) return;
         setLastAutoError(null);
         if (result.data?._passive) {
           setPassiveData(result.data);
@@ -105,13 +108,15 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
           setLastCollected(result.timestamp);
         }
       } catch (e: any) {
-        // 自动采集失败也要可见，避免"不生效"的困惑
-        setLastAutoError(e?.response?.data?.error || e?.message || '采集失败');
+        if (!cancelled) {
+          setLastAutoError(e?.response?.data?.error || e?.message || '采集失败');
+        }
+      } finally {
+        collectingRef.current = false;
       }
-      finally { collectingRef.current = false; }
     }, ms);
-    return () => clearInterval(timer);
-  }, [autoCollect, intervalSec, deviceId, isPassiveDevice]);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [loading, autoCollect, intervalSec, deviceId, isPassiveDevice]);
 
   const applyInterval = (val: number) => {
     if (isNaN(val)) return;
@@ -122,46 +127,54 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
   };
 
   useEffect(() => {
-    loadConfig();
-  }, [deviceId]);
+    let cancelled = false;
+    configDirtyRef.current = false;
+    setData(null);
+    setPassiveData(null);
+    setLastCollected(null);
+    setLastAutoError(null);
+    (async () => {
+      setLoading(true);
+      try {
+        const cfg = await fetchMonitoringConfig(deviceId);
+        if (cancelled) return;
+        setConfig(cfg);
+        setMethod(cfg.method || 'auto');
+        setSshPort(String(cfg.ssh_port || 22));
+        setUsername(cfg.username || '');
+        setPassword(cfg.password || '');
+        setSnmpCommunity(cfg.snmp_community || 'public');
 
-  const loadConfig = async () => {
-    setLoading(true);
-    try {
-      const cfg = await fetchMonitoringConfig(deviceId);
-      setConfig(cfg);
-      setMethod(cfg.method || 'auto');
-      setSshPort(String(cfg.ssh_port || 22));
-      setUsername(cfg.username || '');
-      setPassword(cfg.password || '');
-      setSnmpCommunity(cfg.snmp_community || 'public');
-
-      if (cfg.collected_data && Object.keys(cfg.collected_data).length > 0) {
-        const d = cfg.collected_data;
-        if (d._passive) {
-          setPassiveData(d);
-        } else {
-          setData(d);
-          setLastCollected(cfg.last_collected);
+        if (cfg.collected_data && Object.keys(cfg.collected_data).length > 0) {
+          const d = cfg.collected_data;
+          if (d._passive) {
+            setPassiveData(d);
+          } else {
+            setData(d);
+            setLastCollected(cfg.last_collected);
+          }
         }
+      } catch {} finally {
+        if (!cancelled) setLoading(false);
       }
-    } catch {} finally {
-      setLoading(false);
-    }
-  };
+    })();
+    return () => { cancelled = true; };
+  }, [deviceId]);
 
   const handleCollect = async () => {
     setCollecting(true);
     collectingRef.current = true;
     try {
-      await saveMonitoringConfig(deviceId, {
+      const payload: Partial<MonitoringConfig> = {
         method: method as any,
-        ssh_port: parseInt(sshPort) || 22,
+        ssh_port: parseInt(sshPort, 10) || 22,
         username,
-        password,
         snmp_community: snmpCommunity,
         enabled: 1,
-      });
+      };
+      if (password !== '••••••••') payload.password = password;
+      await saveMonitoringConfig(deviceId, payload);
+      configDirtyRef.current = false;
 
       const result = await collectMonitoringData(deviceId);
       if (result.data?._passive) {
@@ -257,7 +270,7 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
                     <select
                       className="w-full px-2 py-1.5 text-sm rounded-lg border border-primary-200/50 dark:border-content2 bg-white dark:bg-content1 text-primary-900 dark:text-white"
                       value={method}
-                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setMethod(e.target.value)}
+                      onChange={(e: React.ChangeEvent<HTMLSelectElement>) => { configDirtyRef.current = true; setMethod(e.target.value); }}
                     >
                       <option value="auto">自动检测</option>
                       <option value="ssh">SSH (Linux)</option>
@@ -267,18 +280,18 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
                   </div>
                   {method === 'ssh' && (
                     <>
-                      <Input size="sm" label="SSH 端口" value={sshPort} onChange={e => setSshPort(e.target.value)} />
-                      {!isLocal && <Input size="sm" label="用户名" value={username} onChange={e => setUsername(e.target.value)} />}
-                      {!isLocal && <Input size="sm" label="密码" type="password" value={password} onChange={e => setPassword(e.target.value)} />}
+                      <Input size="sm" label="SSH 端口" value={sshPort} onChange={e => { configDirtyRef.current = true; setSshPort(e.target.value); }} />
+                      {!isLocal && <Input size="sm" label="用户名" value={username} onChange={e => { configDirtyRef.current = true; setUsername(e.target.value); }} />}
+                      {!isLocal && <Input size="sm" label="密码" type="password" value={password} onChange={e => { configDirtyRef.current = true; setPassword(e.target.value); }} />}
                     </>
                   )}
                   {method === 'snmp' && (
-                    <Input size="sm" label="SNMP Community" value={snmpCommunity} onChange={e => setSnmpCommunity(e.target.value)} />
+                    <Input size="sm" label="SNMP Community" value={snmpCommunity} onChange={e => { configDirtyRef.current = true; setSnmpCommunity(e.target.value); }} />
                   )}
                   {method === 'wmi' && !isLocal && (
                     <>
-                      <Input size="sm" label="用户名" value={username} onChange={e => setUsername(e.target.value)} />
-                      <Input size="sm" label="密码" type="password" value={password} onChange={e => setPassword(e.target.value)} />
+                      <Input size="sm" label="用户名" value={username} onChange={e => { configDirtyRef.current = true; setUsername(e.target.value); }} />
+                      <Input size="sm" label="密码" type="password" value={password} onChange={e => { configDirtyRef.current = true; setPassword(e.target.value); }} />
                     </>
                   )}
                 </div>
@@ -387,7 +400,7 @@ export default function MonitoringTab({ deviceId, deviceIp, deviceType, isLocal 
                   <div className="flex items-center gap-2 mb-2"><Cpu size={16} className="text-cyan-500" /><span className="text-xs font-semibold text-primary-900 dark:text-white">CPU</span></div>
                   {data.cpu.model && <p className="text-xs text-gray-400 mb-2 truncate">{data.cpu.model}</p>}
                   {data.cpu.cores > 0 && <p className="text-[10px] text-gray-400 mb-2">{data.cpu.cores} 核心</p>}
-                  {data.cpu.usagePercent > 0 && (
+                  {typeof data.cpu.usagePercent === 'number' && data.cpu.usagePercent >= 0 && (
                     <div>
                       <div className="flex justify-between text-xs mb-1"><span className="text-gray-400">使用率</span><span className="font-bold">{Math.round(data.cpu.usagePercent)}%</span></div>
                       <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden"><div className={`h-full rounded-full bg-gradient-to-r ${getColor(data.cpu.usagePercent)}`} style={{ width: `${data.cpu.usagePercent}%` }} /></div>

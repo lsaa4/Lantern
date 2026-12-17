@@ -7,14 +7,18 @@ $scannerExe = Join-Path $root "backend\bin\scanner.exe"
 if (-not (Test-Path $scannerExe)) {
     Write-Host "[!] Go 扫描器未编译" -ForegroundColor Yellow
     $goCmd = Get-Command go -ErrorAction SilentlyContinue
+    if (-not $goCmd -and $env:GO_EXE -and (Test-Path $env:GO_EXE)) { $goCmd = $env:GO_EXE }
     if ($goCmd) {
         Write-Host "    编译中..."
         $env:GOPROXY = "https://goproxy.cn,direct"
         $env:CGO_ENABLED = "0"
         Push-Location (Join-Path $root "scanner")
-        & go build -ldflags "-s -w" -o scanner.exe . 2>&1 | Out-Null
-        $buildOk = ($LASTEXITCODE -eq 0) -and (Test-Path "scanner.exe")
-        Pop-Location
+        try {
+            & $goCmd build -buildvcs=false -ldflags "-s -w" -o scanner.exe . 2>&1 | Out-Null
+            $buildOk = ($LASTEXITCODE -eq 0) -and (Test-Path "scanner.exe")
+        } finally {
+            Pop-Location
+        }
         if ($buildOk) {
             New-Item -ItemType Directory -Path (Split-Path $scannerExe) -Force | Out-Null
             Copy-Item (Join-Path $root "scanner\scanner.exe") $scannerExe -Force
@@ -30,19 +34,19 @@ if (-not (Test-Path $scannerExe)) {
 
 # ── 释放端口 ───────────────────────────────────────────────
 function Free-Port($port) {
-    $pids = netstat -ano 2>$null | Where-Object { $_ -match ":$port\s" -and $_ -match "LISTENING" } | ForEach-Object {
-        $parts = $_ -split '\s+'
+    $procIds = netstat -ano 2>$null | Where-Object { $_ -match ":$port\s" -and $_ -match "LISTENING" } | ForEach-Object {
+        $parts = ($_ -replace '^\s+', '') -split '\s+'
         $parts[-1]
-    } | Sort-Object -Unique
-    if ($pids) {
-        # 仅当占用进程是本项目进程（node/命令行含 lantern 或 backend）时才强杀，避免误杀无关进程
+    } | Where-Object { $_ -match '^\d+$' -and $_ -ne '0' } | Sort-Object -Unique
+    if ($procIds) {
+        $escapedRoot = [regex]::Escape($root)
         $killList = @()
-        foreach ($pid in $pids) {
-            $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$pid" -ErrorAction SilentlyContinue).CommandLine
-            if ($cmd -match "lantern" -or $cmd -match "backend" -or $cmd -match "index\.js") {
-                $killList += $pid
+        foreach ($procId in $procIds) {
+            $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).CommandLine
+            if ($cmd -and ($cmd -match $escapedRoot -or ($cmd -match "lantern" -and $cmd -match "index\.js"))) {
+                $killList += $procId
             } else {
-                Write-Host "  Port $port 被无关进程 PID=$pid 占用，跳过" -ForegroundColor Yellow
+                Write-Host "  Port $port 被无关进程 PID=$procId 占用，跳过" -ForegroundColor Yellow
             }
         }
         if ($killList.Count -gt 0) {
@@ -58,7 +62,7 @@ Free-Port 5173
 
 # ── 启动后端 ───────────────────────────────────────────────
 Write-Host "[1/2] 启动后端 (端口 3001)..." -ForegroundColor Green
-$be = Start-Process cmd -ArgumentList "/c cd /d `"$root\backend`" && set PORT=3001&& npm run dev" -WindowStyle Normal -PassThru
+$be = Start-Process cmd -ArgumentList "/c cd /d `"$root\backend`" && npm run dev" -WindowStyle Normal -PassThru
 Start-Sleep -Seconds 3
 
 # ── 启动前端 ───────────────────────────────────────────────

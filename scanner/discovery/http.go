@@ -15,6 +15,18 @@ import (
 
 var httpTitleRe = regexp.MustCompile(`(?i)<title[^>]*>([^<]+)</title>`)
 
+// Shared transport prevents per-probe socket/goroutine leaks and accepts self-signed LAN certs.
+var sharedHTTPTransport = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   2 * time.Second,
+		KeepAlive: -1,
+	}).DialContext,
+	TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+	DisableKeepAlives:     true,
+	TLSHandshakeTimeout:   2 * time.Second,
+	ResponseHeaderTimeout: 2 * time.Second,
+}
+
 type HTTPFingerprint struct {
 	Title       string
 	Server      string
@@ -27,7 +39,7 @@ type HTTPFingerprint struct {
 func ProbeHTTP(ip string, timeoutMs int) *HTTPFingerprint {
 	ports := []int{80, 443, 8080, 8443}
 	type result struct {
-		fp  *HTTPFingerprint
+		fp   *HTTPFingerprint
 		port int
 	}
 
@@ -43,46 +55,70 @@ func ProbeHTTP(ip string, timeoutMs int) *HTTPFingerprint {
 		}(port)
 	}
 
-	var best *HTTPFingerprint
+	var merged *HTTPFingerprint
 	for i := 0; i < len(ports); i++ {
 		r := <-ch
-		if r.fp != nil {
-			if best == nil || (r.fp.Server != "" && best.Server == "") {
-				best = r.fp
-			}
+		if r.fp == nil {
+			continue
+		}
+		if merged == nil {
+			cp := *r.fp
+			merged = &cp
+			continue
+		}
+		if merged.Title == "" && r.fp.Title != "" {
+			merged.Title = r.fp.Title
+		}
+		if merged.Server == "" && r.fp.Server != "" {
+			merged.Server = r.fp.Server
+		}
+		if merged.Type == "" && r.fp.Type != "" {
+			merged.Type = r.fp.Type
+		}
+		if merged.Model == "" && r.fp.Model != "" {
+			merged.Model = r.fp.Model
+		}
+		if merged.TLS_CN == "" && r.fp.TLS_CN != "" {
+			merged.TLS_CN = r.fp.TLS_CN
+		}
+		if merged.FaviconHash == "" && r.fp.FaviconHash != "" {
+			merged.FaviconHash = r.fp.FaviconHash
 		}
 	}
-	return best
+	return merged
 }
 
 func probeHTTPPort(ip string, port int, timeoutMs int) *HTTPFingerprint {
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 	isTLS := port == 443 || port == 8443
 	if isTLS {
-		if fp := probeHTTPS(net.JoinHostPort(ip, fmt.Sprint(port)), timeout); fp != nil {
+		if fp := probeHTTPS(ip, port, timeout); fp != nil {
 			return fp
 		}
+		return probeHTTPPlain(ip, port, timeout, false)
 	}
-	return probeHTTPPlain(ip, port, timeout)
+	return probeHTTPPlain(ip, port, timeout, true)
 }
 
-func probeHTTPPlain(ip string, port int, timeout time.Duration) *HTTPFingerprint {
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Dial: func(network, addr string) (net.Conn, error) {
-				return net.DialTimeout(network, addr, timeout)
-			},
-		},
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: sharedHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
 
+func probeHTTPPlain(ip string, port int, timeout time.Duration, fallbackHTTPS bool) *HTTPFingerprint {
+	client := newHTTPClient(timeout)
 	url := fmt.Sprintf("http://%s/", net.JoinHostPort(ip, fmt.Sprint(port)))
 	resp, err := client.Get(url)
 	if err != nil {
-		return probeHTTPS(net.JoinHostPort(ip, fmt.Sprint(port)), timeout)
+		if fallbackHTTPS {
+			return probeHTTPS(ip, port, timeout)
+		}
+		return nil
 	}
 	defer resp.Body.Close()
 
@@ -90,68 +126,56 @@ func probeHTTPPlain(ip string, port int, timeout time.Duration) *HTTPFingerprint
 	text := string(body)
 
 	fp := &HTTPFingerprint{}
-
 	if srv := resp.Header.Get("Server"); srv != "" {
 		fp.Server = srv
 	}
-
 	if m := httpTitleRe.FindStringSubmatch(text); m != nil {
 		fp.Title = strings.TrimSpace(m[1])
 	}
-
 	fp.Type = detectHTTPType(text, resp.Header)
-
 	return fp
 }
 
-func probeHTTPS(addr string, timeout time.Duration) *HTTPFingerprint {
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
-		InsecureSkipVerify: true,
-	})
+func probeHTTPS(ip string, port int, timeout time.Duration) *HTTPFingerprint {
+	client := newHTTPClient(timeout)
+	url := fmt.Sprintf("https://%s/", net.JoinHostPort(ip, fmt.Sprint(port)))
+	resp, err := client.Get(url)
 	if err != nil {
 		return nil
 	}
-	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(timeout))
+	defer resp.Body.Close()
 
 	fp := &HTTPFingerprint{}
-
-	if len(conn.ConnectionState().PeerCertificates) > 0 {
-		cert := conn.ConnectionState().PeerCertificates[0]
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		cert := resp.TLS.PeerCertificates[0]
 		fp.TLS_CN = cert.Subject.CommonName
 		for _, name := range cert.DNSNames {
-			if name != fp.TLS_CN {
+			if name != "" && name != fp.TLS_CN {
 				fp.TLS_CN = name
 				break
 			}
 		}
 	}
 
-	fmt.Fprintf(conn, "HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", addr)
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil && n == 0 {
-		return fp
-	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	text := string(body)
 
-	text := string(buf[:n])
-	for _, line := range strings.Split(text, "\r\n") {
-		if strings.HasPrefix(strings.ToLower(line), "server:") {
-			fp.Server = strings.TrimSpace(line[7:])
-		}
+	if srv := resp.Header.Get("Server"); srv != "" {
+		fp.Server = srv
 	}
 	if m := httpTitleRe.FindStringSubmatch(text); m != nil {
 		fp.Title = strings.TrimSpace(m[1])
 	}
-
+	fp.Type = detectHTTPType(text, resp.Header)
 	return fp
 }
 
 func detectHTTPType(body string, headers http.Header) string {
 	lower := strings.ToLower(body)
-	server := strings.ToLower(headers.Get("Server"))
+	server := ""
+	if headers != nil {
+		server = strings.ToLower(headers.Get("Server"))
+	}
 
 	if strings.Contains(lower, "openwrt") || strings.Contains(lower, "luci") {
 		return "OpenWrt"
@@ -180,15 +204,14 @@ func detectHTTPType(body string, headers http.Header) string {
 	if strings.Contains(server, "apache") || strings.Contains(server, "nginx") {
 		return "WebServer"
 	}
-
 	return ""
 }
 
 func probeExtraPaths(ip string, port int, timeoutMs int, fp *HTTPFingerprint) {
 	paths := []string{"/api", "/info", "/cgi-bin/luci/", "/cgi-bin/status"}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-	for _, path := range paths {
-		body, server := httpGet(ip, port, path, timeout)
+	for _, p := range paths {
+		body, server := httpGet(ip, port, p, timeout)
 		if body != "" && fp.Title == "" {
 			if m := httpTitleRe.FindStringSubmatch(body); m != nil {
 				fp.Title = strings.TrimSpace(m[1])
@@ -215,17 +238,7 @@ func probeFavicon(ip string, port int, timeoutMs int, fp *HTTPFingerprint) {
 }
 
 func httpGet(ip string, port int, path string, timeout time.Duration) (body string, server string) {
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Dial: func(network, addr string) (net.Conn, error) {
-				return net.DialTimeout(network, addr, timeout)
-			},
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newHTTPClient(timeout)
 	isTLS := port == 443 || port == 8443
 	scheme := "http"
 	if isTLS {

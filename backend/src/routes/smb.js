@@ -6,7 +6,7 @@ import { Router } from 'express';
 import path from 'path';
 import {
   getClient, disconnectClient, testConnection,
-  listDirectory, getStat, createDirectory,
+  listDirectory, createDirectory,
   renameEntry, deleteFile, deleteDirectory,
   createReadStream, createWriteStream, stat,
 } from '../smb.js';
@@ -14,26 +14,23 @@ import {
 const router = Router();
 
 // ── Multi-mount connection store ────────────────────────────
-// sessionId -> Map<mountId, { config, client, parsed, label, connectedAt }>
-const sessions = new Map();
+// Shared across login & storage token scopes so /api/media/* can resolve SMB mounts cleanly.
+const mountsStore = new Map();
 let mountIdCounter = 0;
 
-function getSession(req) {
-  const sid = req.auth?.sub || req.ip || 'default';
-  if (!sessions.has(sid)) sessions.set(sid, new Map());
-  return sessions.get(sid);
+function getSession() {
+  return mountsStore;
 }
 
-export function resolveSmbPath(req, mountId, filePath) {
-  const sid = req.auth?.sub || req.ip || 'default';
-  if (!sessions.has(sid)) return null;
-  const mount = sessions.get(sid).get(mountId);
+export function resolveSmbPath(_req, mountId, filePath) {
+  if (!mountId) return null;
+  const mount = mountsStore.get(mountId);
   if (!mount || !mount.client) return null;
   const relPath = (filePath || '').replace(/\//g, '\\').replace(/^\\+/, '');
-  if (!relPath) return mount.client.uncPath;
+  if (!relPath || relPath === '.') return mount.client.uncPath;
   const joined = path.join(mount.client.uncPath, relPath);
   const rootNorm = mount.client.uncPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  const joinedNorm = joined.replace(/\\/g, '/').toLowerCase();
+  const joinedNorm = joined.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   if (joinedNorm !== rootNorm && !joinedNorm.startsWith(rootNorm + '/')) return null;
   return joined;
 }
@@ -44,22 +41,34 @@ function generateMountId() {
 
 function getMount(req) {
   const mountId = req.query.mountId || req.body?.mountId;
+  const mounts = getSession();
   if (!mountId) {
-    const mounts = getSession(req);
     if (mounts.size === 1) {
-      const first = mounts.values().next().value;
-      return first || null;
+      return mounts.values().next().value || null;
     }
     return null;
   }
-  return getSession(req).get(mountId) || null;
+  return mounts.get(mountId) || null;
+}
+
+function countMountsForUnc(uncPath) {
+  const target = String(uncPath || '').toLowerCase();
+  let count = 0;
+  for (const m of mountsStore.values()) {
+    if (m.client?.uncPath?.toLowerCase() === target) count++;
+  }
+  return count;
+}
+
+// Use 409 (NOT 401) for missing SMB mount so frontend does not log out of Lantern
+function sendNotConnected(res) {
+  return res.status(409).json({ error: '未连接 SMB，请先配置连接', code: 'SMB_NOT_CONNECTED' });
 }
 
 // ── List all mounts ─────────────────────────────────────────
-router.get('/mounts', (req, res) => {
-  const mounts = getSession(req);
+router.get('/mounts', (_req, res) => {
   const list = [];
-  for (const [mountId, m] of mounts) {
+  for (const [mountId, m] of getSession()) {
     list.push({
       mountId,
       label: m.label,
@@ -75,7 +84,7 @@ router.get('/mounts', (req, res) => {
 // ── Connect / configure SMB ─────────────────────────────────
 router.post('/connect', async (req, res) => {
   try {
-    const { share, username, password, domain = '', label = '' } = req.body;
+    const { share, username, password, domain = '', label = '' } = req.body || {};
     if (!share) return res.status(400).json({ error: '缺少 SMB 共享地址' });
 
     console.log(`[SMB] Connect attempt: share="${share}", user="${username || 'guest'}"`);
@@ -89,12 +98,11 @@ router.post('/connect', async (req, res) => {
       return res.status(400).json({ error: `SMB 地址格式无效: ${err.message}` });
     }
 
-    // Test the connection
     try {
       await testConnection(client);
     } catch (err) {
       console.error('[SMB] Connection test failed:', err.message, err.code);
-      disconnectClient(cfg);
+      if (countMountsForUnc(client.uncPath) === 0) disconnectClient(cfg);
       const msg = (err.message || '').toLowerCase();
       if (msg.includes('logon failure') || msg.includes('password') || msg.includes('1326') || msg.includes('denied') || msg.includes('eacces') || msg.includes('eperm'))
         return res.status(403).json({ error: '认证失败：用户名或密码错误' });
@@ -102,14 +110,15 @@ router.post('/connect', async (req, res) => {
         return res.status(404).json({ error: '共享路径不存在或无法访问' });
       if (msg.includes('econnrefused') || msg.includes('enotfound') || msg.includes('etimedout') || msg.includes('econnreset'))
         return res.status(502).json({ error: '无法连接到 NAS，请检查地址和网络' });
+      if (msg.includes('不支持 windows 原生 smb'))
+        return res.status(501).json({ error: err.message });
       return res.status(500).json({ error: `连接失败: ${err.message}` });
     }
 
-    // Generate mount ID and store
     const mountId = generateMountId();
     const parsed = { host: client.host, shareName: client.shareName };
     const mountLabel = label || parsed.shareName || share;
-    getSession(req).set(mountId, {
+    getSession().set(mountId, {
       config: cfg,
       client,
       parsed,
@@ -121,10 +130,9 @@ router.post('/connect', async (req, res) => {
     try {
       files = await listDirectory(client, '');
     } catch (e) {
-      // 连接成功但目录不可访问：清理挂载与凭据，避免残留
       console.error(`[SMB] listDirectory failed for ${client.uncPath}: ${e.message}`);
-      disconnectClient(cfg);
-      getSession(req).delete(mountId);
+      getSession().delete(mountId);
+      if (countMountsForUnc(client.uncPath) === 0) disconnectClient(cfg);
       throw e;
     }
     console.log(`[SMB] Connected successfully (${mountId}): ${files.length} files in root`);
@@ -137,14 +145,17 @@ router.post('/connect', async (req, res) => {
 
 // ── Disconnect one or all mounts ────────────────────────────
 router.post('/disconnect', (req, res) => {
-  const session = getSession(req);
+  const session = getSession();
   const mountId = req.body?.mountId;
 
   if (mountId) {
     const m = session.get(mountId);
     if (m) {
-      disconnectClient(m.config);
       session.delete(mountId);
+      // Only run net use /delete when no sibling mounts still use the same share
+      if (countMountsForUnc(m.client?.uncPath) === 0) {
+        disconnectClient(m.config);
+      }
     }
     res.json({ success: true });
   } else {
@@ -160,9 +171,9 @@ router.post('/disconnect', (req, res) => {
 router.get('/list', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB，请先配置连接' });
+    if (!m) return sendNotConnected(res);
 
-    const dirPath = (req.query.path || '').replace(/\//g, '\\');
+    const dirPath = String(req.query.path || '').replace(/\//g, '\\');
     const files = await listDirectory(m.client, dirPath || '');
     res.json({ path: req.query.path || '', files });
   } catch (e) {
@@ -182,12 +193,12 @@ router.get('/list', async (req, res) => {
 router.post('/mkdir', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const { parentPath, name } = req.body;
+    const { parentPath, name } = req.body || {};
     if (!name) return res.status(400).json({ error: '缺少目录名' });
 
-    const entry = await createDirectory(m.client, (parentPath || '').replace(/\//g, '\\'), name);
+    const entry = await createDirectory(m.client, String(parentPath || '').replace(/\//g, '\\'), name);
     res.json({ success: true, ...entry });
   } catch (e) {
     const msg = (e.message || '').toLowerCase();
@@ -201,16 +212,16 @@ router.post('/mkdir', async (req, res) => {
 router.post('/rename', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const { filePath, newName } = req.body;
+    const { filePath, newName } = req.body || {};
     if (!newName) return res.status(400).json({ error: '缺少新名称' });
 
-    await renameEntry(m.client, (filePath || '').replace(/\//g, '\\'), newName);
+    await renameEntry(m.client, String(filePath || '').replace(/\//g, '\\'), newName);
     res.json({ success: true });
   } catch (e) {
     const msg = (e.message || '').toLowerCase();
-    if (msg.includes('非法') || msg.includes('invalid')) return res.status(400).json({ error: '非法的新名称' });
+    if (msg.includes('非法') || msg.includes('invalid')) return res.status(400).json({ error: e.message });
     console.error('[SMB] rename error:', e.message);
     res.status(500).json({ error: '重命名失败，请查看服务端日志' });
   }
@@ -220,16 +231,19 @@ router.post('/rename', async (req, res) => {
 router.delete('/delete', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const filePath = (req.query.path || '').replace(/\//g, '\\');
-    if (!filePath) return res.status(400).json({ error: '缺少路径' });
+    const filePath = String(req.query.path || '').replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+    if (!filePath || filePath === '.') return res.status(400).json({ error: '不能删除共享根目录' });
 
     let isDir = false;
     try {
       const st = await stat(m.client, filePath);
       isDir = st.isDirectory();
-    } catch {}
+    } catch (e) {
+      if ((e.message || '').includes('非法路径')) return res.status(400).json({ error: '非法路径' });
+      return res.status(404).json({ error: '文件或目录不存在' });
+    }
 
     if (isDir) {
       await deleteDirectory(m.client, filePath);
@@ -239,7 +253,7 @@ router.delete('/delete', async (req, res) => {
     res.json({ success: true });
   } catch (e) {
     const msg = (e.message || '').toLowerCase();
-    if (msg.includes('非法路径')) return res.status(400).json({ error: '非法路径' });
+    if (msg.includes('非法路径')) return res.status(400).json({ error: e.message });
     console.error('[SMB] delete error:', e.message);
     res.status(500).json({ error: '删除失败，请查看服务端日志' });
   }
@@ -249,9 +263,9 @@ router.delete('/delete', async (req, res) => {
 router.post('/write', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const { path: filePath, content } = req.body;
+    const { path: filePath, content } = req.body || {};
     if (!filePath || content === undefined) {
       return res.status(400).json({ error: '缺少文件路径或内容' });
     }
@@ -259,7 +273,7 @@ router.post('/write', async (req, res) => {
       return res.status(400).json({ error: '文件内容必须是文本' });
     }
 
-    const fp = (filePath || '').replace(/\//g, '\\');
+    const fp = String(filePath).replace(/\//g, '\\');
     const writeStream = createWriteStream(m.client, fp);
     await new Promise((resolve, reject) => {
       writeStream.on('finish', resolve);
@@ -267,7 +281,6 @@ router.post('/write', async (req, res) => {
       writeStream.end(content, 'utf-8');
     });
 
-    // Verify write and get new stat
     let newSize = 0;
     try {
       const st = await stat(m.client, fp);
@@ -277,6 +290,8 @@ router.post('/write', async (req, res) => {
     console.log(`[SMB] File written: ${fp} (${newSize} bytes)`);
     res.json({ success: true, size: newSize, modified: new Date().toISOString() });
   } catch (e) {
+    const msg = (e.message || '').toLowerCase();
+    if (msg.includes('非法路径')) return res.status(400).json({ error: '非法路径' });
     console.error('[SMB] Write error:', e.message);
     res.status(500).json({ error: '写入失败，请查看服务端日志' });
   }
@@ -286,20 +301,23 @@ router.post('/write', async (req, res) => {
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1GB
 
 router.post('/upload', async (req, res) => {
+  let m = null;
+  let fullRelPath = '';
+  let partialCreated = false;
   try {
-    const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    m = getMount(req);
+    if (!m) return sendNotConnected(res);
 
-    const parentPath = (req.query.path || '').replace(/\//g, '\\');
+    const parentPath = String(req.query.path || '').replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
     const rawFileName = req.headers['x-file-name'];
     if (!rawFileName) return res.status(400).json({ error: '缺少文件名 (X-File-Name header)' });
     let fileName;
     try {
-      fileName = decodeURIComponent(rawFileName);
+      fileName = decodeURIComponent(String(rawFileName));
     } catch {
       return res.status(400).json({ error: '文件名编码无效' });
     }
-    if (!fileName || fileName.length > 255 || /[\\/]|\.\./.test(fileName)) {
+    if (!fileName || fileName === '.' || fileName === '..' || fileName.length > 255 || /[\\/\r\n\0]|\.\./.test(fileName)) {
       return res.status(400).json({ error: '非法的文件名' });
     }
 
@@ -308,39 +326,58 @@ router.post('/upload', async (req, res) => {
       return res.status(413).json({ error: '文件过大（超过 1GB 限制）' });
     }
 
-    const fullPath = parentPath ? `${parentPath}\\${fileName}` : fileName;
-    const writeStream = createWriteStream(m.client, fullPath);
+    fullRelPath = parentPath ? `${parentPath}\\${fileName}` : fileName;
+    const writeStream = createWriteStream(m.client, fullRelPath);
+    partialCreated = true;
     let bytesWritten = 0;
-    let aborted = false;
+    let settled = false;
 
     await new Promise((resolve, reject) => {
-      writeStream.on('finish', () => { resolve(); });
-      writeStream.on('error', (err) => {
-        aborted = true;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        req.unpipe(writeStream);
+        writeStream.destroy();
         reject(err);
+      };
+      writeStream.on('finish', () => {
+        if (settled) return;
+        settled = true;
+        resolve();
       });
+      writeStream.on('error', fail);
       req.on('data', (chunk) => {
         bytesWritten += chunk.length;
         if (bytesWritten > MAX_UPLOAD_BYTES) {
-          aborted = true;
-          writeStream.destroy();
-          req.unpipe(writeStream);
-          req.destroy();
-          reject(new Error('上传超过 1GB 限制'));
+          req.pause();
+          fail(new Error('UPLOAD_TOO_LARGE'));
         }
       });
-      req.on('error', (err) => {
-        writeStream.destroy();
-        reject(err);
+      req.on('aborted', () => fail(new Error('UPLOAD_ABORTED')));
+      req.on('error', fail);
+      res.on('close', () => {
+        if (!res.writableEnded) fail(new Error('UPLOAD_ABORTED'));
       });
       req.pipe(writeStream);
     });
 
-    if (aborted) return;
+    partialCreated = false;
     res.json({ success: true, name: fileName, size: bytesWritten });
   } catch (e) {
+    if (partialCreated && m && fullRelPath) {
+      try { await deleteFile(m.client, fullRelPath); } catch {}
+    }
+    if (e.message === 'UPLOAD_ABORTED') return;
     console.error('[SMB] Upload error:', e.message);
-    if (!res.headersSent) res.status(e.message.includes('1GB') ? 413 : 500).json({ error: e.message.includes('1GB') ? '文件过大（超过 1GB 限制）' : '上传失败，请查看服务端日志' });
+    if (!res.headersSent) {
+      if (e.message === 'UPLOAD_TOO_LARGE') {
+        res.status(413).json({ error: '文件过大（超过 1GB 限制）' });
+      } else if ((e.message || '').includes('非法路径')) {
+        res.status(400).json({ error: '非法路径' });
+      } else {
+        res.status(500).json({ error: '上传失败，请查看服务端日志' });
+      }
+    }
   }
 });
 
@@ -350,20 +387,17 @@ const CHUNK_CAP = 16 * 1024 * 1024;
 router.get('/read', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const rawPath = req.query.path || '';
+    const rawPath = String(req.query.path || '');
     const filePath = rawPath.replace(/\//g, '\\');
     if (!filePath) return res.status(400).json({ error: '缺少文件路径' });
-
-    const uncPath = resolveSmbPath(req, req.query.mountId, filePath);
-    console.log(`[SMB] read request: raw="${rawPath}", resolved="${uncPath}"`);
 
     let fileStat;
     try {
       fileStat = await stat(m.client, filePath);
     } catch (e) {
-      console.error(`[SMB] stat failed for ${uncPath}: ${e.message}`);
+      if ((e.message || '').includes('非法路径')) return res.status(400).json({ error: '非法路径' });
       return res.status(404).json({ error: '文件不存在' });
     }
     if (fileStat.isDirectory()) {
@@ -371,8 +405,6 @@ router.get('/read', async (req, res) => {
     }
     const fileSize = fileStat.size || 0;
     const fileName = filePath.replace(/\\/g, '/').split('/').pop();
-
-    console.log(`[SMB] read: ${fileName} (${(fileSize / 1024 / 1024).toFixed(1)}MB) range=${req.headers.range || 'none'}`);
 
     const ext = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : '';
     const mimeTypes = {
@@ -385,20 +417,17 @@ router.get('/read', async (req, res) => {
     };
     const mimeType = mimeTypes[ext] || 'application/octet-stream';
     const isDownload = req.query.download === '1';
-    // 脚本类 MIME（SVG/HTML/XML）强制 attachment，防同源 XSS
     const isScriptable = ['svg', 'html', 'htm', 'xml', 'xhtml'].includes(ext);
     const disposition = (isDownload || isScriptable) ? 'attachment' : 'inline';
 
     const range = req.headers.range;
     if (range) {
-      if (range.includes(',')) {
-        // 多段 Range 不支持
+      if (fileSize === 0 || range.includes(',')) {
         return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
       }
       const parts = range.replace(/bytes=/i, '').split('-');
       let start, end;
       if (parts[0] === '' && parts[1] !== undefined) {
-        // suffix range: bytes=-N
         const n = parseInt(parts[1], 10);
         if (isNaN(n) || n <= 0) {
           return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
@@ -407,8 +436,9 @@ router.get('/read', async (req, res) => {
         end = fileSize - 1;
       } else {
         start = parseInt(parts[0], 10);
-        end = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
-        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= fileSize || end >= fileSize) {
+        const parsedEnd = parts[1] !== undefined && parts[1] !== '' ? parseInt(parts[1], 10) : fileSize - 1;
+        end = Math.min(parsedEnd, fileSize - 1);
+        if (isNaN(start) || isNaN(end) || start < 0 || start >= fileSize || end < start) {
           return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
         }
       }
@@ -431,12 +461,13 @@ router.get('/read', async (req, res) => {
       });
 
       const readStream = createReadStream(m.client, filePath, { start, end });
-      readStream.pipe(res);
+      res.on('close', () => readStream.destroy());
       readStream.on('error', (err) => {
         console.error('[SMB] Range stream error:', err.message);
         if (!res.headersSent) res.status(500).json({ error: '读取文件失败' });
         else res.destroy();
       });
+      readStream.pipe(res);
       return;
     }
 
@@ -450,14 +481,15 @@ router.get('/read', async (req, res) => {
       'Cross-Origin-Resource-Policy': 'cross-origin',
     });
     const readStream = createReadStream(m.client, filePath);
-    readStream.pipe(res);
+    res.on('close', () => readStream.destroy());
     readStream.on('error', (err) => {
       console.error('[SMB] Read stream error:', err.message);
       if (!res.headersSent) res.status(500).json({ error: '读取文件失败' });
       else res.destroy();
     });
+    readStream.pipe(res);
   } catch (e) {
-    console.error(`[SMB] read uncaught error: ${e.message}`, e.stack?.split('\n').slice(0, 3).join('\n'));
+    console.error(`[SMB] read uncaught error: ${e.message}`);
     if (!res.headersSent) res.status(500).json({ error: '读取文件失败，请查看服务端日志' });
   }
 });
@@ -466,9 +498,9 @@ router.get('/read', async (req, res) => {
 router.get('/info', async (req, res) => {
   try {
     const m = getMount(req);
-    if (!m) return res.status(401).json({ error: '未连接 SMB' });
+    if (!m) return sendNotConnected(res);
 
-    const filePath = (req.query.path || '').replace(/\//g, '\\');
+    const filePath = String(req.query.path || '').replace(/\//g, '\\');
     const fileStat = await stat(m.client, filePath);
     const name = filePath.replace(/\\/g, '/').split('/').pop();
     const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
@@ -495,7 +527,7 @@ router.get('/test-read', async (req, res) => {
     const m = getMount(req);
     if (!m) return res.json({ ok: false, error: '未连接 SMB' });
 
-    const filePath = (req.query.path || '').replace(/\//g, '\\');
+    const filePath = String(req.query.path || '').replace(/\//g, '\\');
     const uncPath = resolveSmbPath(req, req.query.mountId, filePath);
 
     let st;
@@ -503,7 +535,10 @@ router.get('/test-read', async (req, res) => {
       return res.json({ ok: false, error: `stat failed: ${e.message}`, uncPath });
     }
 
-    const { createReadStream: fsStream } = await import('fs');
+    if (st.size === 0) {
+      return res.json({ ok: true, size: 0, firstBytesHex: '', uncPath, fileName: filePath.replace(/\\/g, '/').split('/').pop() });
+    }
+
     const result = await new Promise((resolve) => {
       const stream = createReadStream(m.client, filePath, { start: 0, end: Math.min(st.size - 1, 1023) });
       const chunks = [];

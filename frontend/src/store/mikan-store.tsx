@@ -55,7 +55,7 @@ export function MikanProvider({ children }: { children: ReactNode }) {
   // ── Login / Status ──────────────────────────────────────
   const checkStatus = useCallback(async () => {
     try {
-      const { data } = await api.get('/mikan/status');
+      const { data } = await api.get('/mikan/status', { timeout: 60000 });
       setLoginStatus(data);
     } catch { setLoginStatus(null); }
   }, []);
@@ -64,7 +64,7 @@ export function MikanProvider({ children }: { children: ReactNode }) {
     setLoginLoading(true);
     setLoginError('');
     try {
-      const { data } = await api.post('/mikan/login', { username, password });
+      const { data } = await api.post('/mikan/login', { username, password }, { timeout: 60000 });
       setLoginStatus({ loggedIn: true, subscriptionCount: data.subscriptionCount, hasCredentials: true });
       setLoginLoading(false);
       return true;
@@ -85,19 +85,16 @@ export function MikanProvider({ children }: { children: ReactNode }) {
 
   // ── RSS Fetch ────────────────────────────────────────────
   const fetchRSS = useCallback(async () => {
-    console.log('[mikan-ui] fetchRSS called');
     setRssLoading(true);
     setRssError('');
     try {
-      const { data } = await api.post('/mikan/rss', {});
-      console.log('[mikan-ui] fetchRSS response:', data.total, 'items');
+      const { data } = await api.post('/mikan/rss', {}, { timeout: 120000 });
       setRssItems(data.items || []);
       setRssAnimes(data.animes || []);
       if ((data.items || []).length === 0) setRssError('RSS 中没有找到种子项');
       if (data.errors) setRssError('部分番剧获取失败: ' + data.errors.join(', '));
     } catch (e: any) {
       const msg = e?.response?.data?.error || e?.message || 'RSS 解析失败';
-      console.error('[mikan-ui] fetchRSS error:', msg, e?.response?.status);
       setRssError(msg);
       setRssItems([]);
       setRssAnimes([]);
@@ -109,7 +106,7 @@ export function MikanProvider({ children }: { children: ReactNode }) {
     setDownloading(filename);
     setDownloadError('');
     try {
-      await api.post('/mikan/download', { torrentUrl, qbServiceId, filename });
+      await api.post('/mikan/download', { torrentUrl, qbServiceId, filename }, { timeout: 60000 });
       setDownloading(null);
       return { ok: true };
     } catch (e: any) {
